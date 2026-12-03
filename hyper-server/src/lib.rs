@@ -1,0 +1,584 @@
+//! Minimal C ABI around hyper so that ASP.NET Core can use it as an `IServer`.
+//!
+//! Flow:
+//!   1. .NET calls `hs_start(addr, callback, user_data, &server)`.
+//!   2. For every HTTP request hyper buffers the body and invokes `callback`
+//!      on a tokio worker thread. All pointers inside `HsRequest` are valid
+//!      only until the callback returns (the managed side copies them).
+//!   3. Managed side processes the request asynchronously and eventually calls
+//!      `hs_respond(responder, ...)` exactly once.
+//!   4. `hs_stop(server, timeout_ms)` stops accepting, waits for in-flight
+//!      connections (graceful) and tears down the runtime.
+//!
+//! Allocation strategy (steady-state keep-alive request):
+//!   * one `ResponseSlot` per connection, reused for every request;
+//!   * request header map is cleared and reused as the next response header map
+//!     (hyper in turn reuses response maps to parse the next request);
+//!   * the request is released before waiting for .NET, so hyper can keep
+//!     reusing its read buffer instead of allocating a new one;
+//!   * FFI header array lives on the stack, common header values are static.
+
+use std::{
+    convert::Infallible,
+    ffi::c_void,
+    future::Future,
+    mem,
+    net::SocketAddr,
+    panic::{catch_unwind, AssertUnwindSafe},
+    pin::Pin,
+    slice,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    body::{Body, Incoming},
+    header::{HeaderName, HeaderValue, CONTENT_LENGTH, SERVER, TRANSFER_ENCODING},
+    server::conn::http1,
+    service::service_fn,
+    HeaderMap, Request, Response, StatusCode, Version,
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+};
+use smallvec::SmallVec;
+use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
+
+pub const HS_OK: i32 = 0;
+pub const HS_ERR_INVALID_ARG: i32 = -1;
+pub const HS_ERR_BAD_ADDRESS: i32 = -2;
+pub const HS_ERR_BIND: i32 = -3;
+pub const HS_ERR_RUNTIME: i32 = -4;
+pub const HS_ERR_PANIC: i32 = -5;
+
+/// Request headers passed to .NET without touching the heap (typical requests have < 32).
+const INLINE_HEADERS: usize = 32;
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// FFI types
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HsStr {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl HsStr {
+    fn new(b: &[u8]) -> Self {
+        Self { ptr: b.as_ptr(), len: b.len() }
+    }
+
+    unsafe fn as_bytes<'a>(&self) -> &'a [u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(self.ptr, self.len)
+        }
+    }
+}
+
+#[repr(C)]
+pub struct HsHeader {
+    pub name: HsStr,
+    pub value: HsStr,
+}
+
+/// Binary socket address: no string formatting/parsing on either side.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct HsSocketAddr {
+    /// 4 = IPv4 (first 4 bytes of `addr`), 6 = IPv6, 0 = unknown.
+    pub family: u8,
+    pub port: u16,
+    pub scope_id: u32,
+    pub addr: [u8; 16],
+}
+
+impl From<SocketAddr> for HsSocketAddr {
+    fn from(a: SocketAddr) -> Self {
+        match a {
+            SocketAddr::V4(v4) => {
+                let mut addr = [0u8; 16];
+                addr[..4].copy_from_slice(&v4.ip().octets());
+                Self { family: 4, port: v4.port(), scope_id: 0, addr }
+            }
+            SocketAddr::V6(v6) => {
+                Self { family: 6, port: v6.port(), scope_id: v6.scope_id(), addr: v6.ip().octets() }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+pub struct HsRequest {
+    pub method: HsStr,
+    pub path: HsStr,
+    pub query: HsStr,
+    pub protocol: HsStr,
+    pub headers: *const HsHeader,
+    pub headers_len: usize,
+    pub body: HsStr,
+    pub connection_id: u64,
+    pub remote_addr: HsSocketAddr,
+    pub local_addr: HsSocketAddr,
+}
+
+/// Opaque handle passed to .NET (`Arc::into_raw`); `hs_respond` consumes it.
+/// One slot per connection is reused for all of its requests.
+pub struct HsResponder {
+    inner: Mutex<SlotInner>,
+}
+
+#[derive(Default)]
+struct SlotInner {
+    /// Cleared header map to build the response into (recycled from a previous request).
+    headers: HeaderMap,
+    response: Option<Response<Full<Bytes>>>,
+    waker: Option<Waker>,
+}
+
+impl HsResponder {
+    fn lock(&self) -> MutexGuard<'_, SlotInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub type HsRequestCallback =
+    extern "C" fn(user_data: *mut c_void, request: *const HsRequest, responder: *mut HsResponder);
+
+pub struct HsServer {
+    runtime: Option<Runtime>,
+    shutdown: Option<oneshot::Sender<Duration>>,
+    accept_task: Option<JoinHandle<()>>,
+    local_addr: SocketAddr,
+}
+
+#[derive(Clone, Copy)]
+struct Handler {
+    callback: HsRequestCallback,
+    user_data: *mut c_void,
+}
+
+// user_data is a GCHandle owned by the managed side; it is safe to share.
+unsafe impl Send for Handler {}
+unsafe impl Sync for Handler {}
+
+// ---------------------------------------------------------------------------
+// Exports
+// ---------------------------------------------------------------------------
+
+/// Starts a hyper server bound to `addr` (UTF-8 "ip:port").
+#[no_mangle]
+pub unsafe extern "C" fn hs_start(
+    addr: *const u8,
+    addr_len: usize,
+    callback: Option<HsRequestCallback>,
+    user_data: *mut c_void,
+    out_server: *mut *mut HsServer,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(callback) = callback else { return HS_ERR_INVALID_ARG };
+        if out_server.is_null() {
+            return HS_ERR_INVALID_ARG;
+        }
+
+        let addr_bytes = HsStr { ptr: addr, len: addr_len }.as_bytes();
+        let Ok(addr) = std::str::from_utf8(addr_bytes).map(str::parse::<SocketAddr>) else {
+            return HS_ERR_BAD_ADDRESS;
+        };
+        let Ok(addr) = addr else { return HS_ERR_BAD_ADDRESS };
+
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("hyper-worker")
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("[hyper_server] failed to build runtime: {e}");
+                return HS_ERR_RUNTIME;
+            }
+        };
+
+        let listener = match runtime.block_on(TcpListener::bind(addr)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[hyper_server] failed to bind {addr}: {e}");
+                return HS_ERR_BIND;
+            }
+        };
+        let local_addr = listener.local_addr().unwrap_or(addr);
+
+        let (tx, rx) = oneshot::channel();
+        let handler = Handler { callback, user_data };
+        let accept_task = runtime.spawn(accept_loop(listener, local_addr, handler, rx));
+
+        *out_server = Box::into_raw(Box::new(HsServer {
+            runtime: Some(runtime),
+            shutdown: Some(tx),
+            accept_task: Some(accept_task),
+            local_addr,
+        }));
+        HS_OK
+    }))
+    .unwrap_or(HS_ERR_PANIC)
+}
+
+/// Size of `HsRequest`, so the managed side can verify its struct layout.
+#[no_mangle]
+pub extern "C" fn hs_request_size() -> usize {
+    mem::size_of::<HsRequest>()
+}
+
+/// Size of `HsSocketAddr`, so the managed side can verify its struct layout.
+#[no_mangle]
+pub extern "C" fn hs_socket_addr_size() -> usize {
+    mem::size_of::<HsSocketAddr>()
+}
+
+/// Returns the actual bound port (useful when binding to port 0).
+#[no_mangle]
+pub unsafe extern "C" fn hs_local_port(server: *const HsServer) -> u16 {
+    if server.is_null() {
+        0
+    } else {
+        (*server).local_addr.port()
+    }
+}
+
+/// Completes a request. Takes ownership of `responder` (must be called exactly once).
+/// All buffers are copied before returning.
+#[no_mangle]
+pub unsafe extern "C" fn hs_respond(
+    responder: *mut HsResponder,
+    status: u16,
+    headers: *const HsHeader,
+    headers_len: usize,
+    body: *const u8,
+    body_len: usize,
+) -> i32 {
+    if responder.is_null() {
+        return HS_ERR_INVALID_ARG;
+    }
+    let slot = Arc::from_raw(responder as *const HsResponder);
+
+    catch_unwind(AssertUnwindSafe(move || {
+        let body = HsStr { ptr: body, len: body_len }.as_bytes();
+        let headers: &[HsHeader] = if headers.is_null() || headers_len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(headers, headers_len)
+        };
+
+        let waker = {
+            let mut inner = slot.lock();
+            let mut map = mem::take(&mut inner.headers);
+            map.clear();
+            map.reserve(headers.len() + 1);
+
+            for h in headers {
+                let Ok(name) = HeaderName::from_bytes(h.name.as_bytes()) else { continue };
+                let value = h.value.as_bytes();
+                // Body is fully buffered, hyper decides on framing itself and
+                // computes Content-Length from the body — skip redundant copies.
+                if name == TRANSFER_ENCODING || (name == CONTENT_LENGTH && parse_usize(value) == Some(body.len())) {
+                    continue;
+                }
+                let Some(value) = header_value(value) else { continue };
+                map.append(name, value);
+            }
+            if !map.contains_key(SERVER) {
+                map.insert(SERVER, HeaderValue::from_static("hyper (aspnet-rust)"));
+            }
+
+            // Bytes::copy_from_slice(&[]) does not allocate.
+            let mut resp = Response::new(Full::new(Bytes::copy_from_slice(body)));
+            *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            *resp.headers_mut() = map;
+
+            inner.response = Some(resp);
+            inner.waker.take()
+        };
+
+        // Release our reference *before* waking, so the connection observes a
+        // unique slot and can reuse it for the next request.
+        drop(slot);
+        if let Some(w) = waker {
+            w.wake();
+        }
+        HS_OK
+    }))
+    .unwrap_or(HS_ERR_PANIC)
+}
+
+/// Stops accepting connections, waits up to `graceful_timeout_ms` for in-flight
+/// connections and frees the server. No callbacks are invoked after this returns.
+#[no_mangle]
+pub unsafe extern "C" fn hs_stop(server: *mut HsServer, graceful_timeout_ms: u32) {
+    if server.is_null() {
+        return;
+    }
+    let mut server = Box::from_raw(server);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(tx) = server.shutdown.take() {
+            let _ = tx.send(Duration::from_millis(graceful_timeout_ms as u64));
+        }
+        if let Some(rt) = server.runtime.take() {
+            if let Some(task) = server.accept_task.take() {
+                let _ = rt.block_on(task);
+            }
+            rt.shutdown_timeout(Duration::from_secs(1));
+        }
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Server internals
+// ---------------------------------------------------------------------------
+
+/// Per-connection state shared by all requests of the connection.
+struct ConnCtx {
+    handler: Handler,
+    id: u64,
+    remote: HsSocketAddr,
+    local: HsSocketAddr,
+    cache: Mutex<ConnCache>,
+}
+
+#[derive(Default)]
+struct ConnCache {
+    slot: Option<Arc<HsResponder>>,
+    spare_headers: Option<HeaderMap>,
+}
+
+impl ConnCtx {
+    fn cache(&self) -> MutexGuard<'_, ConnCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns a slot armed for a new request (reused when possible).
+    fn take_slot(&self) -> Arc<HsResponder> {
+        let (slot, headers) = {
+            let mut cache = self.cache();
+            (cache.slot.take(), cache.spare_headers.take().unwrap_or_default())
+        };
+        let slot = slot.unwrap_or_else(|| Arc::new(HsResponder { inner: Mutex::new(SlotInner::default()) }));
+        slot.lock().headers = headers;
+        slot
+    }
+
+    fn return_slot(&self, slot: Arc<HsResponder>) {
+        // Only reuse when .NET no longer references it (it drops its Arc before waking us).
+        if Arc::strong_count(&slot) == 1 {
+            // Never keep our own task's waker inside the connection state (would be a cycle).
+            slot.lock().waker = None;
+            self.cache().slot = Some(slot);
+        }
+    }
+
+    fn recycle_headers(&self, mut headers: HeaderMap) {
+        headers.clear();
+        let mut cache = self.cache();
+        if cache.spare_headers.as_ref().map_or(true, |h| h.capacity() < headers.capacity()) {
+            cache.spare_headers = Some(headers);
+        }
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    handler: Handler,
+    mut shutdown: oneshot::Receiver<Duration>,
+) {
+    let graceful = GracefulShutdown::new();
+    let local = HsSocketAddr::from(local_addr);
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        // Without this hyper does a "detect EOF" read while the request is in flight;
+        // the request still references the read buffer, so that read allocates a new
+        // 8 KiB buffer per request. We don't propagate disconnects to .NET anyway.
+        .half_close(true);
+
+    let timeout = loop {
+        tokio::select! {
+            res = listener.accept() => {
+                let (stream, remote) = match res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("[hyper_server] accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+
+                let ctx = Arc::new(ConnCtx {
+                    handler,
+                    id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+                    remote: remote.into(),
+                    local,
+                    cache: Mutex::default(),
+                });
+                let svc = service_fn(move |req| handle(req, ctx.clone()));
+                let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc));
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+            }
+            t = &mut shutdown => break t.unwrap_or(Duration::ZERO),
+        }
+    };
+
+    drop(listener);
+    tokio::select! {
+        _ = graceful.shutdown() => {}
+        _ = tokio::time::sleep(timeout) => {}
+    }
+}
+
+async fn handle(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (mut parts, body) = req.into_parts();
+
+    // PoC: request body is fully buffered before being handed to .NET.
+    let body = match read_body(body).await {
+        Ok(b) => b,
+        Err(_) => return Ok(simple(StatusCode::BAD_REQUEST)),
+    };
+
+    let slot = ctx.take_slot();
+
+    // Everything holding raw pointers lives in this block only (keeps the future Send).
+    {
+        let protocol: &[u8] = match parts.version {
+            Version::HTTP_10 => b"HTTP/1.0",
+            Version::HTTP_2 => b"HTTP/2",
+            _ => b"HTTP/1.1",
+        };
+        let headers: SmallVec<[HsHeader; INLINE_HEADERS]> = parts
+            .headers
+            .iter()
+            .map(|(n, v)| HsHeader { name: HsStr::new(n.as_str().as_bytes()), value: HsStr::new(v.as_bytes()) })
+            .collect();
+
+        let request = HsRequest {
+            method: HsStr::new(parts.method.as_str().as_bytes()),
+            path: HsStr::new(parts.uri.path().as_bytes()),
+            query: HsStr::new(parts.uri.query().unwrap_or("").as_bytes()),
+            protocol: HsStr::new(protocol),
+            headers: headers.as_ptr(),
+            headers_len: headers.len(),
+            body: HsStr::new(&body),
+            connection_id: ctx.id,
+            remote_addr: ctx.remote,
+            local_addr: ctx.local,
+        };
+
+        let responder = Arc::into_raw(slot.clone()) as *mut HsResponder;
+        (ctx.handler.callback)(ctx.handler.user_data, &request, responder);
+    }
+
+    // The request is fully copied by .NET now. Release everything that points into
+    // hyper's read buffer, otherwise hyper must allocate a fresh buffer while we wait.
+    ctx.recycle_headers(mem::take(&mut parts.headers));
+    drop(parts);
+    drop(body);
+
+    let response = WaitResponse(&slot).await;
+    ctx.return_slot(slot);
+    Ok(response)
+}
+
+struct WaitResponse<'a>(&'a HsResponder);
+
+impl Future for WaitResponse<'_> {
+    type Output = Response<Full<Bytes>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut inner = self.0.lock();
+        if let Some(resp) = inner.response.take() {
+            return Poll::Ready(resp);
+        }
+        match &inner.waker {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            _ => inner.waker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+/// Collects the request body. No allocation for empty bodies, zero-copy for
+/// single-chunk bodies (a slice of hyper's read buffer).
+async fn read_body(mut body: Incoming) -> Result<Bytes, hyper::Error> {
+    if body.is_end_stream() {
+        return Ok(Bytes::new());
+    }
+    let mut first = Bytes::new();
+    let mut rest: Option<BytesMut> = None;
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame?.into_data() else { continue }; // trailers are ignored
+        if let Some(buf) = rest.as_mut() {
+            buf.extend_from_slice(&data);
+        } else if first.is_empty() {
+            first = data;
+        } else {
+            let hint = body.size_hint().lower() as usize;
+            let mut buf = BytesMut::with_capacity(first.len() + data.len() + hint);
+            buf.extend_from_slice(&first);
+            buf.extend_from_slice(&data);
+            rest = Some(buf);
+        }
+    }
+    Ok(rest.map_or(first, BytesMut::freeze))
+}
+
+/// Common response header values are served from static memory (no allocation).
+fn header_value(bytes: &[u8]) -> Option<HeaderValue> {
+    const COMMON: &[&str] = &[
+        "text/plain; charset=utf-8",
+        "application/json; charset=utf-8",
+        "text/html; charset=utf-8",
+        "application/problem+json",
+        "application/json",
+        "text/plain",
+        "text/html",
+        "no-cache",
+        "no-store",
+        "nosniff",
+        "keep-alive",
+        "close",
+        "gzip",
+        "br",
+    ];
+    for s in COMMON {
+        if s.as_bytes() == bytes {
+            return Some(HeaderValue::from_static(s));
+        }
+    }
+    HeaderValue::from_bytes(bytes).ok()
+}
+
+fn parse_usize(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 19 || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(b.iter().fold(0usize, |a, d| a * 10 + (d - b'0') as usize))
+}
+
+fn simple(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::new()));
+    *r.status_mut() = status;
+    r
+}

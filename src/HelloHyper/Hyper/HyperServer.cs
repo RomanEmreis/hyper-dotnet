@@ -1,0 +1,206 @@
+using System.Collections.Concurrent;
+using System.Net;
+using Microsoft.Extensions.Options;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http.Features;
+
+namespace HelloHyper.Hyper;
+
+/// <summary>ASP.NET Core <see cref="IServer"/> backed by Rust hyper via FFI.</summary>
+public sealed class HyperServer : IServer
+{
+    private const string DefaultAddress = "http://localhost:5000";
+    private const uint GracefulTimeoutMs = 5000;
+
+    private readonly ILogger<HyperServer> _logger;
+    private readonly AddressesFeature _addresses = new();
+    private readonly List<nint> _servers = [];
+    private readonly Lock _lock = new();
+    private GCHandle _dispatcherHandle;
+
+    private readonly HyperServerOptions _options;
+
+    public HyperServer(ILogger<HyperServer> logger, IOptions<HyperServerOptions> options)
+    {
+        _logger = logger;
+        _options = options.Value;
+        Features.Set<IServerAddressesFeature>(_addresses);
+    }
+
+    public IFeatureCollection Features { get; } = new FeatureCollection();
+
+    public unsafe Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken)
+        where TContext : notnull
+    {
+        lock (_lock)
+        {
+            Native.VerifyAbi();
+            var dispatcher = new RequestDispatcher<TContext>(application, _logger, _options);
+            _dispatcherHandle = GCHandle.Alloc(dispatcher);
+
+            var requested = _addresses.Addresses.Count > 0 ? _addresses.Addresses.ToArray() : [DefaultAddress];
+            _addresses.Addresses.Clear();
+
+            try
+            {
+                foreach (var address in requested)
+                {
+                    var (endPoint, displayHost) = ParseAddress(address);
+                    var bytes = Encoding.UTF8.GetBytes(endPoint.ToString());
+
+                    nint server;
+                    int rc;
+                    fixed (byte* p = bytes)
+                    {
+                        rc = Native.hs_start(p, (nuint)bytes.Length, Native.OnRequestPtr,
+                            GCHandle.ToIntPtr(_dispatcherHandle), &server);
+                    }
+                    if (rc != 0)
+                        throw new IOException($"hyper failed to bind '{address}' ({endPoint}), error code {rc}.");
+
+                    _servers.Add(server);
+                    var port = Native.hs_local_port(server);
+                    _addresses.Addresses.Add($"http://{displayHost}:{port}");
+                    _logger.LogInformation("hyper is listening on {EndPoint}", new IPEndPoint(endPoint.Address, port));
+                }
+            }
+            catch
+            {
+                StopCore();
+                throw;
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    // hs_stop blocks while draining connections, so run it off the caller's thread.
+    public Task StopAsync(CancellationToken cancellationToken) => Task.Run(StopCore, CancellationToken.None);
+
+    public void Dispose() => StopCore();
+
+    private void StopCore()
+    {
+        lock (_lock)
+        {
+            foreach (var server in _servers)
+                Native.hs_stop(server, GracefulTimeoutMs);
+            _servers.Clear();
+
+            // Safe: after hs_stop returns hyper never calls back with this handle.
+            if (_dispatcherHandle.IsAllocated)
+                _dispatcherHandle.Free();
+        }
+    }
+
+    private static (IPEndPoint EndPoint, string DisplayHost) ParseAddress(string address)
+    {
+        const string http = "http://";
+        if (address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"HTTPS is not supported by HyperServer: {address}");
+
+        var rest = address.StartsWith(http, StringComparison.OrdinalIgnoreCase) ? address[http.Length..] : address;
+        rest = rest.TrimEnd('/');
+
+        string host;
+        var port = 80;
+        if (rest.StartsWith('['))
+        {
+            var end = rest.IndexOf(']');
+            host = rest[1..end];
+            if (end + 1 < rest.Length && rest[end + 1] == ':') port = int.Parse(rest[(end + 2)..]);
+        }
+        else
+        {
+            var colon = rest.LastIndexOf(':');
+            host = colon >= 0 ? rest[..colon] : rest;
+            if (colon >= 0) port = int.Parse(rest[(colon + 1)..]);
+        }
+
+        IPAddress ip = host switch
+        {
+            "localhost" => IPAddress.Loopback,
+            "*" or "+" or "" => IPAddress.Any,
+            _ when IPAddress.TryParse(host, out var parsed) => parsed,
+            _ => IPAddress.Any, // like Kestrel: unknown host names bind to all interfaces
+        };
+        var display = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"[{host}]" : host;
+        return (new IPEndPoint(ip, port), display);
+    }
+
+    private sealed class AddressesFeature : IServerAddressesFeature
+    {
+        public ICollection<string> Addresses { get; } = new List<string>();
+        public bool PreferHostingUrls { get; set; }
+    }
+}
+
+internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TContext : notnull
+{
+    private readonly IHttpApplication<TContext> _application;
+    private readonly ILogger _logger;
+    private readonly bool _inline;
+    private readonly ConcurrentQueue<HyperHttpContext<TContext>> _pool = new();
+    private readonly Action<HyperHttpContext<TContext>> _return;
+    private readonly int _maxPooled;
+    private int _pooled;
+
+    public RequestDispatcher(IHttpApplication<TContext> application, ILogger logger, HyperServerOptions options)
+    {
+        (_application, _logger, _inline, _maxPooled) = (application, logger, options.InlineDispatch, options.MaxPooledContexts);
+        _return = Return;
+    }
+
+    public void Dispatch(ref readonly HsRequest request, nint responder)
+    {
+        // Copy native data synchronously; the HsRequest is gone after we return.
+        var context = Rent();
+        context.Initialize(in request, responder);
+
+        if (_inline)
+        {
+            // Run the pipeline right here on the hyper (tokio) thread: no thread hops.
+            // Sync endpoints respond before we even return to Rust. Code after the first
+            // real await continues on the .NET thread pool as usual.
+            // Caveat: blocking calls in endpoints would block a tokio worker.
+            _ = context.ProcessAsync();
+        }
+        else
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(context, preferLocal: false);
+        }
+    }
+
+    private HyperHttpContext<TContext> Rent()
+    {
+        if (_pool.TryDequeue(out var ctx))
+        {
+            Interlocked.Decrement(ref _pooled);
+            return ctx;
+        }
+        return new HyperHttpContext<TContext>(_application, _logger, _return);
+    }
+
+    private void Return(HyperHttpContext<TContext> ctx)
+    {
+        if (Interlocked.Increment(ref _pooled) <= _maxPooled)
+            _pool.Enqueue(ctx);
+        else
+            Interlocked.Decrement(ref _pooled);
+    }
+}
+
+public sealed class HyperServerOptions
+{
+    /// <summary>
+    /// Run the ASP.NET Core pipeline directly on the hyper worker thread instead of
+    /// queueing it to the .NET thread pool. Lower latency and CPU; do not enable if
+    /// endpoints block synchronously.
+    /// </summary>
+    public bool InlineDispatch { get; set; }
+
+    /// <summary>Maximum number of idle request contexts kept for reuse.</summary>
+    public int MaxPooledContexts { get; set; } = 1024;
+}
