@@ -16,7 +16,6 @@ src/HelloHyper/
   Hyper/KnownStrings.cs       interning of methods, header names and header values
   Hyper/Native.cs             P/Invoke (LibraryImport), ref struct interop types, [UnmanagedCallersOnly] callback
   Diagnostics.cs              /_stats endpoint (--stats=true): allocations, GC pauses, CPU, memory
-bench/compare.py              Kestrel vs hyper vs hyper-inline comparison
 ```
 
 ## Running
@@ -43,10 +42,11 @@ Endpoints: `GET /`, `GET /hello/{name}` (JSON), `POST /greet` (JSON body), `GET 
 # Rust-side allocations per request
 cargo run --release --example alloc_bench --manifest-path hyper-server/Cargo.toml
 
-# Kestrel vs hyper: throughput, latency tails, GC, memory, idle connection cost
+# Kestrel vs hyper: run the app with --stats=true (plus --server=kestrel or --hyper-inline=true),
+# then compare GET /_stats before and after a load run
 dotnet build -c Release src/HelloHyper
 cargo build --release --examples --manifest-path hyper-server/Cargo.toml
-python bench/compare.py --servers kestrel hyper hyper-inline
+dotnet src/HelloHyper/bin/Release/net10.0/HelloHyper.dll --urls http://127.0.0.1:5080 --stats=true
 
 # load generator alone: addr path connections seconds (in Git Bash on Windows prefix with MSYS_NO_PATHCONV=1)
 hyper-server/target/release/examples/load 127.0.0.1:5080 /hello/world 64 10
