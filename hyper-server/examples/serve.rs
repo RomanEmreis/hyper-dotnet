@@ -7,7 +7,7 @@ use std::{ffi::c_void, ptr};
 
 use hyper_server::*;
 
-const BODY: &[u8] = b"Hello World from ASP.NET Core on HyperServer!";
+const BODY: &[u8] = b"Hello, World!"; // same as /plaintext
 const CT_NAME: &[u8] = b"Content-Type";
 const CT_VALUE: &[u8] = b"text/plain; charset=utf-8";
 

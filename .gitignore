@@ -3,3 +3,4 @@ obj/
 target/
 *.user
 .vs/
+bench-results/

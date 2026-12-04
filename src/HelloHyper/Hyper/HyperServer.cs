@@ -142,6 +142,7 @@ internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TCo
     private readonly IHttpApplication<TContext> _application;
     private readonly ILogger _logger;
     private readonly bool _inline;
+    private readonly HyperDiagnosticMode _diagnostic;
     private readonly ConcurrentQueue<HyperHttpContext<TContext>> _pool = new();
     private readonly Action<HyperHttpContext<TContext>> _return;
     private readonly int _maxPooled;
@@ -150,14 +151,29 @@ internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TCo
     public RequestDispatcher(IHttpApplication<TContext> application, ILogger logger, HyperServerOptions options)
     {
         (_application, _logger, _inline, _maxPooled) = (application, logger, options.InlineDispatch, options.MaxPooledContexts);
+        _diagnostic = options.DiagnosticMode;
         _return = Return;
     }
 
     public void Dispatch(ref readonly HsRequest request, nint responder)
     {
+        if (_diagnostic == HyperDiagnosticMode.Raw)
+        {
+            // Cost of FFI + Rust glue only: no context, no copies, no ASP.NET Core.
+            StaticResponse.Send(responder);
+            return;
+        }
+
         // Copy native data synchronously; the HsRequest is gone after we return.
         var context = Rent();
         context.Initialize(in request, responder);
+
+        if (_diagnostic == HyperDiagnosticMode.Context)
+        {
+            // Cost of our request/response plumbing without the ASP.NET Core pipeline.
+            context.ProcessStatic(StaticResponse.Body);
+            return;
+        }
 
         if (_inline)
         {
@@ -203,4 +219,39 @@ public sealed class HyperServerOptions
 
     /// <summary>Maximum number of idle request contexts kept for reuse.</summary>
     public int MaxPooledContexts { get; set; } = 1024;
+
+    /// <summary>Benchmark-only short circuits that bypass parts of the request path.</summary>
+    public HyperDiagnosticMode DiagnosticMode { get; set; }
+}
+
+public enum HyperDiagnosticMode
+{
+    /// <summary>Normal operation.</summary>
+    None,
+
+    /// <summary>Answer "Hello, World!" straight from the FFI callback (measures FFI + Rust glue).</summary>
+    Raw,
+
+    /// <summary>Copy the request into a pooled context and answer without the ASP.NET Core pipeline.</summary>
+    Context,
+}
+
+/// <summary>Static "Hello, World!" response used by the diagnostic modes.</summary>
+internal static unsafe class StaticResponse
+{
+    public static ReadOnlySpan<byte> Body => "Hello, World!"u8;
+
+    public static void Send(nint responder)
+    {
+        // u8 literals live in the assembly image: fixed does not move or copy anything.
+        fixed (byte* name = "Content-Type"u8)
+        fixed (byte* value = "text/plain; charset=utf-8"u8)
+        fixed (byte* body = Body)
+        {
+            HsHeader header = default;
+            header.Name = new HsStr(name, 12);
+            header.Value = new HsStr(value, 25);
+            Native.hs_respond(responder, 200, &header, 1, body, (nuint)Body.Length);
+        }
+    }
 }

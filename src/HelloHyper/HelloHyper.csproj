@@ -12,8 +12,9 @@
     <RustLibName Condition="$([MSBuild]::IsOSPlatform('OSX'))">libhyper_server.dylib</RustLibName>
   </PropertyGroup>
 
-  <!-- Build the Rust cdylib before compiling C# and ship it next to the app. -->
-  <Target Name="CargoBuild" BeforeTargets="BeforeBuild">
+  <!-- Build the Rust cdylib before compiling C# and ship it next to the app.
+       Container builds pass -p:SkipCargoBuild=true -p:RustTargetDir=<dir with a prebuilt library>. -->
+  <Target Name="CargoBuild" BeforeTargets="BeforeBuild" Condition="'$(SkipCargoBuild)' != 'true'">
     <Exec Command="cargo build --release" WorkingDirectory="$(RustCrateDir)" />
   </Target>
 

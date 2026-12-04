@@ -187,6 +187,17 @@ internal sealed class HyperHttpContext<TContext> :
         RemotePort = LocalPort = 0;
     }
 
+    /// <summary>Diagnostics: answers with a static body, bypassing the ASP.NET Core pipeline.</summary>
+    public void ProcessStatic(ReadOnlySpan<byte> body)
+    {
+        _responseHeaders["Content-Type"] = "text/plain; charset=utf-8";
+        _responseBody.Write(body);
+        HasStarted = true;
+        SendResponse(200);
+        Reset();
+        _return(this);
+    }
+
     private const int MaxStackHeaders = 64;
 
     private unsafe void SendResponse(int status, bool includeBody = true)

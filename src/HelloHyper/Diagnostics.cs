@@ -33,6 +33,8 @@ public static class Diagnostics
                 privateBytes = p.PrivateMemorySize64,
                 peakWorkingSetBytes = p.PeakWorkingSet64,
                 threads = p.Threads.Count,
+                threadPoolWorkItems = ThreadPool.CompletedWorkItemCount,
+                lockContentions = Monitor.LockContentionCount,
             };
         });
     }

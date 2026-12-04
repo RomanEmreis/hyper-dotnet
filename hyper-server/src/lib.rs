@@ -49,7 +49,12 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
 };
 use smallvec::SmallVec;
-use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    runtime::Runtime,
+    sync::watch,
+    task::JoinHandle,
+};
 
 pub const HS_OK: i32 = 0;
 pub const HS_ERR_INVALID_ARG: i32 = -1;
@@ -158,10 +163,49 @@ pub type HsRequestCallback =
     extern "C" fn(user_data: *mut c_void, request: *const HsRequest, responder: *mut HsResponder);
 
 pub struct HsServer {
-    runtime: Option<Runtime>,
-    shutdown: Option<oneshot::Sender<Duration>>,
-    accept_task: Option<JoinHandle<()>>,
+    shutdown: watch::Sender<Option<Duration>>,
+    backend: Option<Backend>,
     local_addr: SocketAddr,
+}
+
+enum Backend {
+    /// One multi-threaded tokio runtime with a single listener (work stealing).
+    Shared { runtime: Runtime, accept_task: JoinHandle<()> },
+    /// Thread-per-core: N single-threaded runtimes, each with its own SO_REUSEPORT
+    /// listener; a connection lives on one thread from accept to close.
+    PerCore { threads: Vec<std::thread::JoinHandle<()>> },
+}
+
+/// Experimental knobs, read from environment variables at `hs_start`:
+///   HYPER_RUNTIME=shared|per-core  (per-core needs SO_REUSEPORT, i.e. Unix; default: shared)
+///   HYPER_WORKERS=N                (default: available parallelism)
+///   HYPER_BACKLOG=N                (listen backlog, default: 1024)
+struct Config {
+    per_core: bool,
+    workers: Option<usize>,
+    backlog: u32,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let per_core = var("HYPER_RUNTIME").is_some_and(|v| v.eq_ignore_ascii_case("per-core"));
+        let config = Self {
+            per_core: per_core && cfg!(unix),
+            workers: var("HYPER_WORKERS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            backlog: var("HYPER_BACKLOG").and_then(|v| v.parse().ok()).unwrap_or(1024),
+        };
+        if per_core && !config.per_core {
+            eprintln!("[hyper_server] HYPER_RUNTIME=per-core needs SO_REUSEPORT (Unix); using shared runtime");
+        }
+        eprintln!(
+            "[hyper_server] runtime={} workers={} backlog={}",
+            if config.per_core { "per-core" } else { "shared" },
+            config.workers.map_or_else(|| "auto".to_string(), |n| n.to_string()),
+            config.backlog
+        );
+        config
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -199,40 +243,106 @@ pub unsafe extern "C" fn hs_start(
         };
         let Ok(addr) = addr else { return HS_ERR_BAD_ADDRESS };
 
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("hyper-worker")
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                eprintln!("[hyper_server] failed to build runtime: {e}");
-                return HS_ERR_RUNTIME;
-            }
-        };
-
-        let listener = match runtime.block_on(TcpListener::bind(addr)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[hyper_server] failed to bind {addr}: {e}");
-                return HS_ERR_BIND;
-            }
-        };
-        let local_addr = listener.local_addr().unwrap_or(addr);
-
-        let (tx, rx) = oneshot::channel();
+        let config = Config::from_env();
         let handler = Handler { callback, user_data };
-        let accept_task = runtime.spawn(accept_loop(listener, local_addr, handler, rx));
+        let (tx, rx) = watch::channel(None);
+        let started = if config.per_core {
+            start_per_core(addr, &config, handler, rx)
+        } else {
+            start_shared(addr, &config, handler, rx)
+        };
 
-        *out_server = Box::into_raw(Box::new(HsServer {
-            runtime: Some(runtime),
-            shutdown: Some(tx),
-            accept_task: Some(accept_task),
-            local_addr,
-        }));
-        HS_OK
+        match started {
+            Ok((backend, local_addr)) => {
+                *out_server = Box::into_raw(Box::new(HsServer { shutdown: tx, backend: Some(backend), local_addr }));
+                HS_OK
+            }
+            // Dropping `tx` stops any per-core threads that were already started.
+            Err(code) => code,
+        }
     }))
     .unwrap_or(HS_ERR_PANIC)
+}
+
+fn start_shared(
+    addr: SocketAddr,
+    config: &Config,
+    handler: Handler,
+    shutdown: watch::Receiver<Option<Duration>>,
+) -> Result<(Backend, SocketAddr), i32> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("hyper-worker");
+    if let Some(n) = config.workers {
+        builder.worker_threads(n);
+    }
+    let runtime = builder.build().map_err(|e| {
+        eprintln!("[hyper_server] failed to build runtime: {e}");
+        HS_ERR_RUNTIME
+    })?;
+    let listener = runtime.block_on(bind_listener(addr, config.backlog, false)).map_err(|e| {
+        eprintln!("[hyper_server] failed to bind {addr}: {e}");
+        HS_ERR_BIND
+    })?;
+    let local_addr = listener.local_addr().unwrap_or(addr);
+    let accept_task = runtime.spawn(accept_loop(listener, local_addr, handler, shutdown));
+    Ok((Backend::Shared { runtime, accept_task }, local_addr))
+}
+
+fn start_per_core(
+    addr: SocketAddr,
+    config: &Config,
+    handler: Handler,
+    shutdown: watch::Receiver<Option<Duration>>,
+) -> Result<(Backend, SocketAddr), i32> {
+    let workers = config
+        .workers
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let mut threads = Vec::with_capacity(workers);
+    let mut local_addr = addr;
+
+    for i in 0..workers {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
+            eprintln!("[hyper_server] failed to build runtime: {e}");
+            HS_ERR_RUNTIME
+        })?;
+        // The listener is registered with this runtime's reactor; the runtime then moves
+        // to its own thread. After the first bind `local_addr` carries the concrete port.
+        let listener = runtime.block_on(bind_listener(local_addr, config.backlog, true)).map_err(|e| {
+            eprintln!("[hyper_server] failed to bind {local_addr}: {e}");
+            HS_ERR_BIND
+        })?;
+        if i == 0 {
+            local_addr = listener.local_addr().unwrap_or(addr);
+        }
+        let shutdown = shutdown.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("hyper-core-{i}"))
+            .spawn(move || {
+                runtime.block_on(accept_loop(listener, local_addr, handler, shutdown));
+                runtime.shutdown_timeout(Duration::from_secs(1));
+            })
+            .map_err(|e| {
+                eprintln!("[hyper_server] failed to spawn worker thread: {e}");
+                HS_ERR_RUNTIME
+            })?;
+        threads.push(thread);
+    }
+    Ok((Backend::PerCore { threads }, local_addr))
+}
+
+async fn bind_listener(addr: SocketAddr, backlog: u32, reuse_port: bool) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    #[cfg(unix)]
+    {
+        socket.set_reuseaddr(true)?;
+        if reuse_port {
+            socket.set_reuseport(true)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
+    socket.bind(addr)?;
+    socket.listen(backlog)
 }
 
 /// Size of `HsRequest`, so the managed side can verify its struct layout.
@@ -331,14 +441,18 @@ pub unsafe extern "C" fn hs_stop(server: *mut HsServer, graceful_timeout_ms: u32
     }
     let mut server = Box::from_raw(server);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(tx) = server.shutdown.take() {
-            let _ = tx.send(Duration::from_millis(graceful_timeout_ms as u64));
-        }
-        if let Some(rt) = server.runtime.take() {
-            if let Some(task) = server.accept_task.take() {
-                let _ = rt.block_on(task);
+        let _ = server.shutdown.send(Some(Duration::from_millis(graceful_timeout_ms as u64)));
+        match server.backend.take() {
+            Some(Backend::Shared { runtime, accept_task }) => {
+                let _ = runtime.block_on(accept_task);
+                runtime.shutdown_timeout(Duration::from_secs(1));
             }
-            rt.shutdown_timeout(Duration::from_secs(1));
+            Some(Backend::PerCore { threads }) => {
+                for thread in threads {
+                    let _ = thread.join();
+                }
+            }
+            None => {}
         }
     }));
 }
@@ -400,19 +514,24 @@ async fn accept_loop(
     listener: TcpListener,
     local_addr: SocketAddr,
     handler: Handler,
-    mut shutdown: oneshot::Receiver<Duration>,
+    mut shutdown: watch::Receiver<Option<Duration>>,
 ) {
     let graceful = GracefulShutdown::new();
     let local = HsSocketAddr::from(local_addr);
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
+        // TEMPORARY (benchmarking): hyper <= 1.13 re-creates the header read timer for every
+        // request (allocation + tokio timer-driver lock), which can halve throughput.
+        // Fixed upstream in hyperium/hyper#4285 (unreleased). TODO: restore the default
+        // 30s timeout (slowloris protection) once a release with the fix is out.
+        .header_read_timeout(None)
         // Without this hyper does a "detect EOF" read while the request is in flight;
         // the request still references the read buffer, so that read allocates a new
         // 8 KiB buffer per request. We don't propagate disconnects to .NET anyway.
         .half_close(true);
 
-    let timeout = loop {
+    loop {
         tokio::select! {
             res = listener.accept() => {
                 let (stream, remote) = match res {
@@ -438,9 +557,11 @@ async fn accept_loop(
                     let _ = conn.await;
                 });
             }
-            t = &mut shutdown => break t.unwrap_or(Duration::ZERO),
+            // Shutdown requested, or the server handle is gone (sender dropped).
+            _ = shutdown.changed() => break,
         }
-    };
+    }
+    let timeout = (*shutdown.borrow()).unwrap_or(Duration::ZERO);
 
     drop(listener);
     tokio::select! {
