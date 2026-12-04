@@ -9,6 +9,22 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResol
 
 // `dotnet run -- --server=kestrel` to compare with the stock server.
 var useHyper = !string.Equals(builder.Configuration["server"], "kestrel", StringComparison.OrdinalIgnoreCase);
+
+// Kestrel's inline mode for comparison: `--kestrel-inline=true` runs the application on the socket I/O threads
+// (also set DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1); `--kestrel-ioqueues=N` sets the I/O queue count.
+if (!useHyper)
+{
+    var kestrelInline = builder.Configuration.GetValue<bool>("kestrel-inline");
+    var ioQueues = builder.Configuration.GetValue<int?>("kestrel-ioqueues");
+    if (kestrelInline || ioQueues is not null)
+    {
+        builder.WebHost.UseSockets(o =>
+        {
+            o.UnsafePreferInlineScheduling = kestrelInline;
+            if (ioQueues is { } n) o.IOQueueCount = n;
+        });
+    }
+}
 if (useHyper)
 {
     // `--hyper-dispatch=adaptive|inline|threadpool` (default: adaptive; `--hyper-inline=true` = inline).

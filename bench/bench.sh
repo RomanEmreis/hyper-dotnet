@@ -33,7 +33,7 @@ Usage: bench/bench.sh [options]
 
   --engine docker|podman     Container engine (default: docker)
   --targets "LIST"           Targets, optionally with +modifiers (default: kestrel hyper hyper-inline pure-hyper)
-                             kestrel | hyper | hyper-inline | pure-hyper
+                             kestrel | kestrel-inline | hyper | hyper-inline | hyper-adaptive | pure-hyper
                              hyper-raw  (.NET callback answers statically: FFI + Rust glue cost)
                              hyper-ctx  (pooled context, no ASP.NET Core pipeline)
                              kestrel-aot | hyper-aot | hyper-inline-aot  (Native AOT, Rust linked statically)
@@ -95,6 +95,8 @@ target_spec() {
     image="$APP_IMAGE"; entry=(); envs=(); dotnet=true
     case "$base" in
         kestrel)      args=(--server=kestrel --stats=true) ;;
+        # Kestrel with the application on the socket I/O threads (its counterpart of hyper-inline).
+        kestrel-inline) args=(--server=kestrel --kestrel-inline=true --stats=true); envs+=(-e DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1) ;;
         hyper)        args=(--hyper-dispatch=threadpool --stats=true) ;;
         hyper-inline) args=(--hyper-inline=true --stats=true) ;;
         hyper-adaptive) args=(--hyper-dispatch=adaptive --stats=true --Logging:LogLevel:HelloHyper=Information) ;;
