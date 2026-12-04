@@ -137,7 +137,7 @@ public sealed class HyperServer : IServer
     }
 }
 
-internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TContext : notnull
+internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TContext : notnull
 {
     private readonly IHttpApplication<TContext> _application;
     private readonly ILogger _logger;
@@ -155,7 +155,7 @@ internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TCo
         _return = Return;
     }
 
-    public void Dispatch(ref readonly HsRequest request, nint responder)
+    public override void Dispatch(ref readonly HsRequest request, nint responder)
     {
         if (_diagnostic == HyperDiagnosticMode.Raw)
         {
@@ -191,6 +191,14 @@ internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TCo
 
     private HyperHttpContext<TContext> Rent()
     {
+        // Per-thread slot first: in inline mode a hyper thread handles its requests one at a
+        // time and gets the context back before the next one (no atomics on the hot path).
+        var cached = t_cached;
+        if (cached is not null && ReferenceEquals(cached.ReturnToPool, _return))
+        {
+            t_cached = null;
+            return cached;
+        }
         if (_pool.TryDequeue(out var ctx))
         {
             Interlocked.Decrement(ref _pooled);
@@ -201,11 +209,18 @@ internal sealed class RequestDispatcher<TContext> : IRequestDispatcher where TCo
 
     private void Return(HyperHttpContext<TContext> ctx)
     {
+        if (t_cached is null)
+        {
+            t_cached = ctx;
+            return;
+        }
         if (Interlocked.Increment(ref _pooled) <= _maxPooled)
             _pool.Enqueue(ctx);
         else
             Interlocked.Decrement(ref _pooled);
     }
+
+    [ThreadStatic] private static HyperHttpContext<TContext>? t_cached;
 }
 
 public sealed class HyperServerOptions

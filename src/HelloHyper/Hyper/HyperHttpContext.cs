@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections;
+using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -33,13 +34,15 @@ internal sealed class HyperHttpContext<TContext> :
     private readonly ILogger _logger;
     private readonly Action<HyperHttpContext<TContext>> _return;
 
-    private readonly HeaderDictionary _requestHeaders = new();
-    private readonly HeaderDictionary _responseHeaders = new();
+    private readonly RequestHeaderDictionary _requestHeaders = new();
+    private readonly ResponseHeaderDictionary _responseHeaders = new();
     private readonly RequestBodyStream _requestBody = new();
     private readonly ResponseBodyWriter _responseBody = new();
     private readonly Stack<(Func<object, Task> Callback, object State)> _onStarting = new();
     private readonly Stack<(Func<object, Task> Callback, object State)> _onCompleted = new();
     private readonly List<KeyValuePair<Type, object>> _extraFeatures = new();
+    // True once middleware replaced one of our own features (e.g. wrapped the response body).
+    private bool _ownFeatureOverridden;
 
     private nint _responder;
     private CancellationTokenSource? _abortedCts;
@@ -59,6 +62,9 @@ internal sealed class HyperHttpContext<TContext> :
         _return = returnToPool;
         ResetRequestState();
     }
+
+    /// <summary>The pool this context returns to (identifies its owning dispatcher).</summary>
+    public Action<HyperHttpContext<TContext>> ReturnToPool => _return;
 
     /// <summary>Copies the native request (valid only during this call).</summary>
     public void Initialize(ref readonly HsRequest req, nint responder)
@@ -80,21 +86,14 @@ internal sealed class HyperHttpContext<TContext> :
 
         unsafe
         {
-            for (nuint i = 0; i < req.HeadersLen; i++)
-            {
-                ref readonly var h = ref req.Headers[i];
-                var name = KnownStrings.HeaderName(h.Name.Span);
-                var value = KnownStrings.HeaderValue(h.Value.Span);
-                if (_requestHeaders.TryGetValue(name, out var existing))
-                    _requestHeaders[name] = StringValues.Concat(existing, value);
-                else
-                    _requestHeaders[name] = value;
-            }
+            // Raw bytes only; strings are created lazily if the app reads the headers.
+            _requestHeaders.Load(req.Headers, checked((int)req.HeadersLen));
         }
 
         var body = req.Body.Span;
         if (!body.IsEmpty) _requestBody.Set(body);
-        CanHaveBody = !body.IsEmpty || _requestHeaders.ContentLength > 0 || _requestHeaders.ContainsKey("Transfer-Encoding");
+        // Bodies are fully buffered by hyper: a non-empty body or a chunked request can have one.
+        CanHaveBody = !body.IsEmpty || _requestHeaders.HasRaw("transfer-encoding"u8);
 
         (_connectionNumber, _remote, _local) = (req.ConnectionId, req.RemoteAddr, req.LocalAddr);
         RemotePort = req.RemoteAddr.Port;
@@ -106,13 +105,63 @@ internal sealed class HyperHttpContext<TContext> :
     void IThreadPoolWorkItem.Execute() => _ = ProcessAsync();
 
     /// <summary>Runs the ASP.NET Core pipeline; completes synchronously for sync endpoints.</summary>
-    public async Task ProcessAsync()
+    public Task ProcessAsync()
+    {
+        // The pipeline sets AsyncLocals (Activity.Current, logging scopes). On a long-lived hyper
+        // thread they would stick to the thread and leak into the next request (every request's
+        // Activity parented to the previous one), so restore the thread's ExecutionContext on exit,
+        // exactly as an async method does. Thread pool threads are reset by the pool itself.
+        var previous = ExecutionContext.Capture();
+        try
+        {
+            return ProcessCore();
+        }
+        finally
+        {
+            if (previous is not null) ExecutionContext.Restore(previous);
+        }
+    }
+
+    private Task ProcessCore()
     {
         var context = _application.CreateContext(this);
+        Task processing;
+        try
+        {
+            processing = _application.ProcessRequestAsync(context);
+        }
+        catch (Exception ex)
+        {
+            processing = Task.FromException(ex);
+        }
+
+        // Fast path for synchronous endpoints without OnStarting/OnCompleted callbacks:
+        // finish inline, no async state machine.
+        if (processing.IsCompletedSuccessfully && _onStarting.Count == 0 && _onCompleted.Count == 0)
+        {
+            try
+            {
+                HasStarted = true;
+                SendResponse(StatusCode);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to send response");
+                SendResponse(500, includeBody: false);
+            }
+            Complete(context, error: null);
+            return Task.CompletedTask;
+        }
+
+        return ProcessSlowAsync(context, processing);
+    }
+
+    private async Task ProcessSlowAsync(TContext context, Task processing)
+    {
         Exception? error = null;
         try
         {
-            await _application.ProcessRequestAsync(context);
+            await processing;
         }
         catch (Exception ex)
         {
@@ -139,8 +188,12 @@ internal sealed class HyperHttpContext<TContext> :
         }
 
         if (_onCompleted.Count > 0) await FireOnCompletedAsync();
-        _application.DisposeContext(context, error);
+        Complete(context, error);
+    }
 
+    private void Complete(TContext context, Exception? error)
+    {
+        _application.DisposeContext(context, error);
         Reset();
         _return(this);
     }
@@ -148,13 +201,14 @@ internal sealed class HyperHttpContext<TContext> :
     private void Reset()
     {
         ResetRequestState();
-        _requestHeaders.Clear();
-        _responseHeaders.Clear();
+        _requestHeaders.Reset();
+        _responseHeaders.Reset();
         _requestBody.Reset();
         _responseBody.Reset();
         _onStarting.Clear();
         _onCompleted.Clear();
         _extraFeatures.Clear();
+        _ownFeatureOverridden = false;
         _featureRevision++;
 
         if (_abortedCts is { } cts && !cts.TryReset())
@@ -200,27 +254,48 @@ internal sealed class HyperHttpContext<TContext> :
 
     private const int MaxStackHeaders = 64;
 
+    private static unsafe void PutHeader(HsHeader* headers, ref int i, byte* buffer, ref int pos, int nameLength, int valueLength)
+    {
+        headers[i].Name = new HsStr(buffer + pos, nameLength);
+        headers[i].Value = new HsStr(buffer + pos + nameLength, valueLength);
+        pos += nameLength + valueLength;
+        i++;
+    }
+
     private unsafe void SendResponse(int status, bool includeBody = true)
     {
         var responder = _responder;
         _responder = 0;
         if (responder == 0) return;
 
-        // Enumerate the concrete HeaderDictionary (struct enumerator: no boxing, no interface
-        // dispatch). If the app replaced Response.Headers, copy its content over first.
-        var headersDict = _responseHeaders;
-        if (includeBody && !ReferenceEquals(ResponseHeaders, _responseHeaders))
+        // If the app replaced Response.Headers, copy its content into ours first.
+        var h = _responseHeaders;
+        if (includeBody && !ReferenceEquals(ResponseHeaders, h))
         {
             foreach (var (name, values) in ResponseHeaders)
-                headersDict[name] = values;
+                h[name] = values;
         }
 
-        // Pass 1: count header lines and their encoded size.
+        var body = includeBody ? _responseBody.WrittenSpan : default;
+        // hyper derives Content-Length from the body; send it only when it differs (e.g. HEAD).
+        var sendLength = includeBody && h.ContentLengthValue is { } declared && declared != body.Length;
+
+        // Pass 1: count header lines and their encoded size (known headers first, no hashing).
         var count = 0;
         var totalBytes = 0;
         if (includeBody)
         {
-            foreach (var (name, values) in headersDict)
+            foreach (var v in h.ContentTypeValue)
+            {
+                count++;
+                totalBytes += "Content-Type".Length + Encoding.UTF8.GetByteCount(v ?? string.Empty);
+            }
+            if (sendLength)
+            {
+                count++;
+                totalBytes += "Content-Length".Length + 20;
+            }
+            foreach (var (name, values) in h.Other)
             {
                 foreach (var v in values)
                 {
@@ -238,8 +313,6 @@ internal sealed class HyperHttpContext<TContext> :
         var bytes = ArrayPool<byte>.Shared.Rent(totalBytes);
         try
         {
-            var body = includeBody ? _responseBody.WrittenSpan : default;
-
             fixed (byte* hb = bytes)
             fixed (byte* bp = body)
             {
@@ -248,16 +321,25 @@ internal sealed class HyperHttpContext<TContext> :
                 var pos = 0;
                 if (includeBody)
                 {
-                    foreach (var (name, values) in headersDict)
+                    foreach (var v in h.ContentTypeValue)
+                    {
+                        var nl = Encoding.ASCII.GetBytes("Content-Type", bytes.AsSpan(pos));
+                        var vl = Encoding.UTF8.GetBytes(v ?? string.Empty, bytes.AsSpan(pos + nl));
+                        PutHeader(headers, ref i, hb, ref pos, nl, vl);
+                    }
+                    if (sendLength)
+                    {
+                        var nl = Encoding.ASCII.GetBytes("Content-Length", bytes.AsSpan(pos));
+                        h.ContentLengthValue!.Value.TryFormat(bytes.AsSpan(pos + nl), out var vl, provider: CultureInfo.InvariantCulture);
+                        PutHeader(headers, ref i, hb, ref pos, nl, vl);
+                    }
+                    foreach (var (name, values) in h.Other)
                     {
                         foreach (var v in values)
                         {
                             var nl = Encoding.ASCII.GetBytes(name, bytes.AsSpan(pos));
                             var vl = Encoding.UTF8.GetBytes(v ?? string.Empty, bytes.AsSpan(pos + nl));
-                            headers[i].Name = new HsStr(hb + pos, nl);
-                            headers[i].Value = new HsStr(hb + pos + nl, vl);
-                            pos += nl + vl;
-                            i++;
+                            PutHeader(headers, ref i, hb, ref pos, nl, vl);
                         }
                     }
                 }
@@ -306,6 +388,9 @@ internal sealed class HyperHttpContext<TContext> :
     {
         get
         {
+            // Fast path: our own features, as long as no middleware replaced one of them.
+            if (!_ownFeatureOverridden && IsOwnFeature(key)) return this;
+
             // Overrides set by middleware (e.g. a wrapped response body) take precedence.
             foreach (var kv in _extraFeatures)
                 if (kv.Key == key) return kv.Value;
@@ -314,6 +399,7 @@ internal sealed class HyperHttpContext<TContext> :
         set
         {
             _featureRevision++;
+            if (IsOwnFeature(key)) _ownFeatureOverridden = true;
             for (var i = 0; i < _extraFeatures.Count; i++)
             {
                 if (_extraFeatures[i].Key != key) continue;

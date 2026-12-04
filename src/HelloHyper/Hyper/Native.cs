@@ -61,10 +61,14 @@ internal struct HsSocketAddr
     };
 }
 
-internal interface IRequestDispatcher
+/// <summary>
+/// Target of the native callback. An abstract class rather than an interface: the per-request
+/// call from FFI is a plain virtual call (no interface dispatch, notably cheaper under Native AOT).
+/// </summary>
+internal abstract class RequestDispatcher
 {
     /// <summary>Called on a hyper (tokio) thread. Must copy everything it needs and return quickly.</summary>
-    void Dispatch(ref readonly HsRequest request, nint responder);
+    public abstract void Dispatch(ref readonly HsRequest request, nint responder);
 }
 
 internal static unsafe partial class Native
@@ -113,7 +117,8 @@ internal static unsafe partial class Native
         // Exceptions must never escape into native code.
         try
         {
-            var dispatcher = (IRequestDispatcher)GCHandle.FromIntPtr(userData).Target!;
+            // The handle always targets a RequestDispatcher (see HyperServer.StartAsync).
+            var dispatcher = Unsafe.As<RequestDispatcher>(GCHandle.FromIntPtr(userData).Target!);
             dispatcher.Dispatch(ref *request, responder);
         }
         catch

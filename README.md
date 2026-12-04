@@ -149,26 +149,29 @@ Takeaways:
 - Memory: hyper-inline ~40 MB vs Kestrel ~53–61 MB; pure hyper ~6 MB.
 - Rust-side allocations per keep-alive request: 1 (copy of the response body).
 
-JIT vs Native AOT (same session, 3 rounds; .NET allocations per request: hyper 1115 B, Kestrel 1131 B):
+Current results, JIT vs Native AOT (same session, 3 rounds; .NET allocations per request: hyper 1115 B, Kestrel ~1100 B):
 
-| target | req/s | p99 | CPU / request | memory |
+| target | req/s | p99 | CPU / request (user + sys) | memory |
 |---|---|---|---|---|
-| `kestrel` (JIT) | 273k | 2.7 ms | 32.9 µs | 53 MB |
-| `kestrel-aot` | 260k | 2.7 ms | 35.1 µs | 49 MB |
-| `hyper-inline` (JIT) | 256k | 2.6 ms | 41.3 µs | 40 MB |
-| `hyper-inline-aot` (static Rust) | 238k | 2.7 ms | 45.1 µs | 22 MB |
-| `hyper-inline-aot-dyn` (Rust `.so`) | 226k | 3.1 ms | 47.3 µs | 23 MB |
-| `hyper-inline+percore+pin` (JIT) | **300k** | 3.9 ms | 37.4 µs | 39 MB |
-| `hyper-inline-aot+percore+pin` | 259k | 4.5 ms | 43.7 µs | 22 MB |
+| `kestrel` (JIT) | 278k | 2.8 ms | 33.1 µs (15.9 + 17.2) | 55 MB |
+| `kestrel-aot` | 274k | 3.2 ms | 34.7 µs (17.5 + 17.2) | 50 MB |
+| `hyper-inline` (JIT) | 274k | 2.5 ms | 38.1 µs (17.1 + 21.0) | 39 MB |
+| `hyper-inline-aot` (static Rust) | 237k | 3.3 ms | 45.1 µs (21.2 + 23.6) | 23 MB |
+| `hyper-inline+percore+pin` (JIT) | **326k** | 3.1 ms | 34.6 µs (16.3 + 18.3) | 37 MB |
+| `hyper-inline-aot+percore+pin` | 286k | 3.3 ms | 40.3 µs (19.8 + 20.5) | 21 MB |
 
+- Best configuration: JIT + thread-per-core + pinning: **+17% req/s over Kestrel**, user CPU on par with Kestrel,
+  ~4.5% more total CPU per request, similar p99, ~1/3 less memory.
+- Bridge work that got there (vs. the first AOT measurements: 41.3 → 38.1 µs shared, 37.4 → 34.6 µs per-core):
+  response headers with fields for Content-Type/Content-Length (no hashing, no number formatting), request headers
+  kept as raw bytes and materialized lazily, a fast path for our own features in `IFeatureCollection`, an abstract
+  dispatcher class instead of an interface, a synchronous completion path without an async state machine (restoring
+  the thread's `ExecutionContext` so `AsyncLocal`s such as `Activity.Current` do not leak between requests on hyper
+  threads), and a per-thread context cache instead of a concurrent queue.
 - Native AOT costs CPU for both servers (no Dynamic PGO: interface and generic virtual dispatch —
-  `RhpInterfaceDispatch1`, `GVMLookupForSlot` — dominate the managed profile), more so for hyper whose bridge goes
-  through `IFeatureCollection`. Targeting AVX2 (`x86-64-v3`) instead of the default baseline ISA narrows the gap.
-- Static linking removes `__tls_get_addr` (the `.so` uses the general-dynamic TLS model) and P/Invoke stubs:
-  ~2 µs and ~5% req/s vs the AOT build that loads the `.so`.
-- AOT halves memory: hyper-inline 22 MB vs 40 MB (JIT) vs Kestrel 49–53 MB.
-- Best throughput so far: JIT + thread-per-core + pinning, ~10% above Kestrel, at ~14% more CPU per request and a
-  higher p99.
+  `RhpInterfaceDispatch1`, `GVMLookupForSlot` — dominate the managed profile), more for hyper. Targeting AVX2
+  (`x86-64-v3`) instead of the default baseline ISA narrows the gap. Static linking removes `__tls_get_addr` and
+  P/Invoke stubs (~2 µs and ~5% req/s vs the AOT build that loads the `.so`). AOT halves memory (hyper 21–23 MB).
 
 On Windows (load generator on the same machine, loopback) 70–80% of server CPU per request is kernel time for every
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in
