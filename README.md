@@ -44,7 +44,7 @@ podman run --rm -p 7878:7878 --entrypoint /app-aot/HelloHyper localhost/hyper-do
 ```
 
 Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSON), `POST /greet` (JSON body),
-`GET /boom` (unhandled exception → 500).
+`GET /boom` (unhandled exception → 500), `GET /block/{ms}` (synchronously blocking, to exercise dispatch modes).
 
 ### Options
 
@@ -52,7 +52,9 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 |---|---|
 | `--server=kestrel` | stock Kestrel instead of hyper (for comparison) |
 | `-p:PublishAot=true -r <rid>` | Native AOT publish; add `-p:HyperStaticLink=true` to link the Rust static library into the executable (`DirectPInvoke`, no `dlopen`); linux-x64 targets `x86-64-v3` (AVX2) by default |
-| `--hyper-inline=true` | run the ASP.NET Core pipeline directly on hyper worker threads (no thread pool hop) |
+| `--hyper-dispatch=threadpool` | default: every request is queued to the .NET thread pool (safe for blocking code) |
+| `--hyper-dispatch=inline` (`--hyper-inline=true`) | run the pipeline directly on hyper worker threads until its first real await (fastest; blocking code stalls hyper) |
+| `--hyper-dispatch=adaptive` | inline by default; (method, path) keys that keep holding hyper threads move to the thread pool, with exponential re-probing |
 | `--stats=true` | expose `GET /_stats` |
 | `--hyper-diag=raw` | benchmark only: the .NET callback answers statically (FFI + Rust glue cost) |
 | `--hyper-diag=context` | benchmark only: pooled context + response, no ASP.NET Core pipeline |
@@ -75,9 +77,11 @@ thread pool work items from `/_stats`.
 bash bench/bench.sh --engine podman                       # builds images, default targets
 bash bench/bench.sh --engine podman --no-build --rounds 2 --duration 8s --warmup-duration 5s \
     --targets "kestrel hyper-inline hyper-inline+percore pure-hyper+percore"
+bash bench/bench.sh --engine podman --no-build --background "/block/20 32" \
+    --targets "kestrel hyper hyper-inline hyper-adaptive"    # with blocking requests next to the measured ones
 ```
 
-Targets: `kestrel`, `hyper`, `hyper-inline`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
+Targets: `kestrel`, `hyper`, `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
 the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+gqi-N`, `+ei-N`,
 `+ioev-N`, `+wks`, `+nodatas`, `+gen0-64m`, `+short`, `+env-KEY=VALUE`.
@@ -184,6 +188,24 @@ Thread pool dispatch (the safe default, `hyper` without inline):
   (43.0 → 39.3 µs) and a better p99 (3.8 → 2.9 ms); `=1000` halves hyper's throughput while it slightly helps Kestrel.
 - Remaining gap vs Kestrel (~8% req/s, ~5 µs CPU): one extra cross-thread wake per request, because the response
   must go back to hyper's connection task, while Kestrel's thread pool thread writes to the socket itself.
+
+Adaptive dispatch (`--hyper-dispatch=adaptive`), 2 rounds; B adds 32 connections of `GET /block/20` (`Thread.Sleep(20)`) next to the measured `/plaintext` load:
+
+| target | A: req/s | A: p99 | A: CPU / request | B: `/plaintext` req/s | B: `/plaintext` p99 | B: `/block` req/s |
+|---|---|---|---|---|---|---|
+| `kestrel` | 242k | 3.8 ms | 36.3 µs | 44k | 47 ms | 802–876 |
+| `hyper` (thread pool) | 238k | 4.3 ms | 43.9 µs | 51k | 40 ms | 835–913 |
+| `hyper-inline` | 270k | 2.5 ms | 38.7 µs | 40k | 79 ms | 582 |
+| `hyper-adaptive` | 263k | 2.6 ms | 39.7 µs | **257k** | **8 ms** | 835–841 |
+
+- Without blocking code adaptive costs ~1 µs per request over inline (timestamps, JIT/GC counters) and no key is
+  demoted. With blocking requests, they are demoted to the thread pool (32/32 slow samples; 1 s, 2 s, 4 s, 8 s
+  back-off) while fast requests stay inline: they are unaffected by thread pool starvation that drags Kestrel and
+  the thread pool mode down to ~45–50k req/s.
+- What made it robust: JIT time on the current thread is subtracted (cold start), samples overlapping a GC are
+  dropped, and the decision window (32 samples, 24 slow) is larger than the number of hyper workers, so a
+  process-wide stall cannot demote a key by itself (slow samples arrive in bursts: only ~0.08% of `/plaintext`
+  executions take over 0.5 ms, yet a window of 8 used to fill up during stalls).
 
 On Windows (load generator on the same machine, loopback) 70–80% of server CPU per request is kernel time for every
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in
