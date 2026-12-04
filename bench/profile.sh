@@ -36,8 +36,9 @@ entry=(); envs=()
 AOT_ARGS=(--urls=http://0.0.0.0:7878 --Logging:LogLevel:Default=Warning)
 case "$base" in
     kestrel)      args=(--server=kestrel) ;;
-    hyper)        args=() ;;
+    hyper)        args=(--hyper-dispatch=threadpool) ;;
     hyper-inline) args=(--hyper-inline=true) ;;
+    hyper-adaptive) args=(--hyper-dispatch=adaptive) ;;
     hyper-raw)    args=(--hyper-diag=raw) ;;
     hyper-ctx)    args=(--hyper-diag=context) ;;
     pure-hyper)   entry=(--entrypoint /usr/local/bin/hyper-serve); args=(0.0.0.0:7878) ;;

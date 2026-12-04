@@ -45,6 +45,7 @@ Usage: bench/bench.sh [options]
                                         +env-KEY=VALUE        (any environment variable for the server)
                                         +wks +nodatas +gen0-64m          (.NET GC)
                                         +short  (answer from the first middleware, no endpoint)
+                                        +nomw   (adaptive without the post-routing UseHyperDispatch middleware)
                              e.g. "kestrel hyper-inline hyper-inline+percore+nodatas"
   --rounds N                 Interleaved rounds per target (default: 2)
   --connections N            wrk connections (default: 256)
@@ -56,7 +57,8 @@ Usage: bench/bench.sh [options]
   --wrk-cpus LIST            Explicit wrk CPU set, e.g. 12-21
   --path PATH                HTTP path (default: /plaintext)
   --background "PATH N"      Run a second wrk with N connections on PATH during each measured run
-                             (e.g. "/block/20 32": blocking requests next to the measured ones)
+                             (e.g. "/block/20 32": blocking requests next to the measured ones;
+                             "{rand}" in PATH becomes a random number per request: "/block/20/x{rand} 32")
   --no-build                 Reuse already built images
 EOF
 }
@@ -93,7 +95,7 @@ target_spec() {
     image="$APP_IMAGE"; entry=(); envs=(); dotnet=true
     case "$base" in
         kestrel)      args=(--server=kestrel --stats=true) ;;
-        hyper)        args=(--stats=true) ;;
+        hyper)        args=(--hyper-dispatch=threadpool --stats=true) ;;
         hyper-inline) args=(--hyper-inline=true --stats=true) ;;
         hyper-adaptive) args=(--hyper-dispatch=adaptive --stats=true --Logging:LogLevel:HelloHyper=Information) ;;
         hyper-ctx)    args=(--hyper-diag=context); dotnet=false ;;   # /_stats is short-circuited too
@@ -102,7 +104,7 @@ target_spec() {
         volga)        image="localhost/volga-bench:latest"; args=(); dotnet=false ;;
         # Native AOT builds; the entrypoint is replaced, so pass --urls and logging explicitly.
         kestrel-aot)          entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --server=kestrel --stats=true) ;;
-        hyper-aot)            entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --stats=true) ;;
+        hyper-aot)            entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-dispatch=threadpool --stats=true) ;;
         hyper-inline-aot)     entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true --stats=true) ;;
         hyper-inline-aot-dyn) entry=(--entrypoint /app-aot-dyn/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true --stats=true) ;;
         *) return 1 ;;
@@ -122,7 +124,8 @@ target_spec() {
             wks)        envs+=(-e DOTNET_gcServer=0) ;;
             nodatas)    envs+=(-e DOTNET_GCDynamicAdaptationMode=0) ;;
             gen0-64m)   envs+=(-e DOTNET_GCgen0size=0x4000000) ;;
-            short)      args+=(--short-circuit=true) ;;                      # answer from the first middleware
+            short)      args+=(--short-circuit=true) ;;
+            nomw)       args+=(--hyper-dispatch-middleware=false) ;;                 # without app.UseHyperDispatch()                      # answer from the first middleware
             *) return 1 ;;
         esac
     done
@@ -235,9 +238,13 @@ for round in $(seq 1 "$ROUNDS"); do
         c0=$(cgroup_cpu)
         bg_id=""
         if [ -n "$BG_PATH" ]; then
+            bg_script=(); bg_url="http://server:7878${BG_PATH}"
+            if [[ "$BG_PATH" == *"{rand}"* ]]; then
+                bg_script=(-e "WRK_PATH_TEMPLATE=$BG_PATH"); bg_url="http://server:7878/"
+            fi
             bg_id=$("$ENGINE" run --detach --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
-                --ulimit nofile=1048576:1048576 --pids-limit -1 "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" \
-                -d "$DURATION" --timeout 5s --latency "http://server:7878${BG_PATH}")
+                --ulimit nofile=1048576:1048576 --pids-limit -1 "${bg_script[@]}" "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" \
+                -d "$DURATION" --timeout 5s --latency $([ ${#bg_script[@]} -gt 0 ] && echo "-s /scripts/path-template.lua") "$bg_url")
         fi
         out=$(wrk_run "$DURATION")
         c1=$(cgroup_cpu)

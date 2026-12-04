@@ -27,12 +27,19 @@ internal sealed class HyperHttpContext<TContext> :
     IHttpResponseBodyFeature,
     IHttpRequestBodyDetectionFeature,
     IHttpConnectionFeature,
-    IHttpRequestLifetimeFeature
+    IHttpRequestLifetimeFeature,
+    IHyperDispatchFeature
     where TContext : notnull
 {
     private readonly IHttpApplication<TContext> _application;
     private readonly ILogger _logger;
     private readonly Action<HyperHttpContext<TContext>> _return;
+    private readonly AdaptiveDispatch? _adaptive;
+
+    // Adaptive dispatch state of the current request.
+    private IEndpointFeature? _endpointFeature;
+    private bool _runningInline;
+    private bool _leftHyperThread;
 
     private readonly RequestHeaderDictionary _requestHeaders = new();
     private readonly ResponseHeaderDictionary _responseHeaders = new();
@@ -55,11 +62,12 @@ internal sealed class HyperHttpContext<TContext> :
     private string? _connectionId;
     private IPAddress? _remoteIp, _localIp;
 
-    public HyperHttpContext(IHttpApplication<TContext> application, ILogger logger, Action<HyperHttpContext<TContext>> returnToPool)
+    public HyperHttpContext(IHttpApplication<TContext> application, ILogger logger, Action<HyperHttpContext<TContext>> returnToPool, AdaptiveDispatch? adaptive)
     {
         _application = application;
         _logger = logger;
         _return = returnToPool;
+        _adaptive = adaptive;
         ResetRequestState();
     }
 
@@ -105,7 +113,13 @@ internal sealed class HyperHttpContext<TContext> :
     void IThreadPoolWorkItem.Execute() => _ = ProcessAsync();
 
     /// <summary>Runs the ASP.NET Core pipeline; completes synchronously for sync endpoints.</summary>
-    public Task ProcessAsync()
+    public Task ProcessAsync() => ProcessAsync(out _, out _);
+
+    /// <summary>
+    /// Runs the pipeline; <paramref name="endpoint"/> and <paramref name="leftHyperThread"/> describe the
+    /// synchronous part (read before the context can complete and be reused).
+    /// </summary>
+    public Task ProcessAsync(out Endpoint? endpoint, out bool leftHyperThread)
     {
         // The pipeline sets AsyncLocals (Activity.Current, logging scopes). On a long-lived hyper
         // thread they would stick to the thread and leak into the next request (every request's
@@ -114,7 +128,7 @@ internal sealed class HyperHttpContext<TContext> :
         var previous = ExecutionContext.Capture();
         try
         {
-            return ProcessCore();
+            return ProcessCore(out endpoint, out leftHyperThread);
         }
         finally
         {
@@ -122,7 +136,7 @@ internal sealed class HyperHttpContext<TContext> :
         }
     }
 
-    private Task ProcessCore()
+    private Task ProcessCore(out Endpoint? endpoint, out bool leftHyperThread)
     {
         var context = _application.CreateContext(this);
         Task processing;
@@ -135,20 +149,23 @@ internal sealed class HyperHttpContext<TContext> :
             processing = Task.FromException(ex);
         }
 
-        // Fast path for synchronous endpoints without OnStarting/OnCompleted callbacks:
-        // finish inline, no async state machine.
-        if (processing.IsCompletedSuccessfully && _onStarting.Count == 0 && _onCompleted.Count == 0)
+        // The synchronous part is over: capture what adaptive dispatch needs before the request can
+        // complete (fast path below, or concurrently on the thread pool) and the context be reused.
+        endpoint = _endpointFeature?.Endpoint;
+        leftHyperThread = _leftHyperThread;
+
+        // Fast path: the pipeline completed synchronously. OnStarting/OnCompleted callbacks are invoked
+        // synchronously too (ASP.NET Core registers one on almost every request: disposal of the
+        // request services scope); we only fall back to an async continuation if one of them is
+        // actually asynchronous. No async state machine on the common path.
+        if (processing.IsCompletedSuccessfully)
         {
-            try
-            {
-                HasStarted = true;
-                SendResponse(StatusCode);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to send response");
-                SendResponse(500, includeBody: false);
-            }
+            var send = SendAsync();
+            if (!send.IsCompleted) return FinishAfterSendAsync(context, send);
+
+            var completed = _onCompleted.Count == 0 ? Task.CompletedTask : FireOnCompletedAsync();
+            if (!completed.IsCompleted) return CompleteAfterAsync(context, completed, error: null);
+
             Complete(context, error: null);
             return Task.CompletedTask;
         }
@@ -169,15 +186,23 @@ internal sealed class HyperHttpContext<TContext> :
             _logger.LogError(ex, "Unhandled exception while processing {Method} {Path}", Method, Path);
         }
 
+        if (error is not null && !HasStarted)
+        {
+            StatusCode = 500;
+            ReasonPhrase = null;
+            _responseHeaders.Clear();
+            _responseBody.Clear();
+        }
+        await SendAsync();
+        if (_onCompleted.Count > 0) await FireOnCompletedAsync();
+        Complete(context, error);
+    }
+
+    /// <summary>Fires OnStarting callbacks and sends the response; completes synchronously when they do.</summary>
+    private async Task SendAsync()
+    {
         try
         {
-            if (error is not null && !HasStarted)
-            {
-                StatusCode = 500;
-                ReasonPhrase = null;
-                _responseHeaders.Clear();
-                _responseBody.Clear();
-            }
             await FireOnStartingAsync();
             SendResponse(StatusCode);
         }
@@ -186,8 +211,18 @@ internal sealed class HyperHttpContext<TContext> :
             _logger.LogError(ex, "Failed to send response");
             SendResponse(500, includeBody: false);
         }
+    }
 
+    private async Task FinishAfterSendAsync(TContext context, Task send)
+    {
+        await send;
         if (_onCompleted.Count > 0) await FireOnCompletedAsync();
+        Complete(context, error: null);
+    }
+
+    private async Task CompleteAfterAsync(TContext context, Task onCompleted, Exception? error)
+    {
+        await onCompleted;
         Complete(context, error);
     }
 
@@ -209,6 +244,9 @@ internal sealed class HyperHttpContext<TContext> :
         _onCompleted.Clear();
         _extraFeatures.Clear();
         _ownFeatureOverridden = false;
+        _endpointFeature = null;
+        _runningInline = false;
+        _leftHyperThread = false;
         _featureRevision++;
 
         if (_abortedCts is { } cts && !cts.TryReset())
@@ -400,6 +438,7 @@ internal sealed class HyperHttpContext<TContext> :
         {
             _featureRevision++;
             if (IsOwnFeature(key)) _ownFeatureOverridden = true;
+            if (key == typeof(IEndpointFeature)) _endpointFeature = value as IEndpointFeature;
             for (var i = 0; i < _extraFeatures.Count; i++)
             {
                 if (_extraFeatures[i].Key != key) continue;
@@ -417,7 +456,8 @@ internal sealed class HyperHttpContext<TContext> :
         key == typeof(IHttpResponseBodyFeature) ||
         key == typeof(IHttpRequestBodyDetectionFeature) ||
         key == typeof(IHttpConnectionFeature) ||
-        key == typeof(IHttpRequestLifetimeFeature);
+        key == typeof(IHttpRequestLifetimeFeature) ||
+        key == typeof(IHyperDispatchFeature);
 
     public TFeature? Get<TFeature>() => (TFeature?)this[typeof(TFeature)];
     public void Set<TFeature>(TFeature? instance) => this[typeof(TFeature)] = instance;
@@ -425,7 +465,8 @@ internal sealed class HyperHttpContext<TContext> :
     public IEnumerator<KeyValuePair<Type, object>> GetEnumerator()
     {
         foreach (var t in (Type[])[typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
-                     typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpConnectionFeature), typeof(IHttpRequestLifetimeFeature)])
+                     typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpConnectionFeature), typeof(IHttpRequestLifetimeFeature),
+                     typeof(IHyperDispatchFeature)])
         {
             if (this[t] is { } f) yield return new(t, f);
         }
@@ -501,4 +542,17 @@ internal sealed class HyperHttpContext<TContext> :
     }
 
     public void Abort() => (_abortedCts ??= new()).Cancel();
+
+    // ---- IHyperDispatchFeature ------------------------------------------
+
+    /// <summary>Set by the dispatcher before processing.</summary>
+    public bool RunningInline { get => _runningInline; set => _runningInline = value; }
+
+    public bool ShouldLeaveHyperThread(Endpoint endpoint) => _adaptive?.IsDemoted(endpoint) ?? false;
+
+    public void LeftHyperThread()
+    {
+        _leftHyperThread = true;
+        _runningInline = false;
+    }
 }

@@ -7,19 +7,24 @@ var builder = WebApplication.CreateBuilder(args);
 // Source-generated JSON metadata: required for Native AOT, used by both builds.
 builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));
 
-// `dotnet run -- --server=kestrel` to compare with the stock server,
-// `--hyper-inline=true` to run the pipeline directly on hyper threads.
-if (!string.Equals(builder.Configuration["server"], "kestrel", StringComparison.OrdinalIgnoreCase))
+// `dotnet run -- --server=kestrel` to compare with the stock server.
+var useHyper = !string.Equals(builder.Configuration["server"], "kestrel", StringComparison.OrdinalIgnoreCase);
+if (useHyper)
 {
-    // `--hyper-dispatch=threadpool|inline|adaptive` (`--hyper-inline=true` is a shortcut for inline).
+    // `--hyper-dispatch=adaptive|inline|threadpool` (default: adaptive; `--hyper-inline=true` = inline).
     if (!Enum.TryParse<HyperDispatchMode>(builder.Configuration["hyper-dispatch"], ignoreCase: true, out var dispatch))
-        dispatch = builder.Configuration.GetValue<bool>("hyper-inline") ? HyperDispatchMode.Inline : HyperDispatchMode.ThreadPool;
+        dispatch = builder.Configuration.GetValue<bool>("hyper-inline") ? HyperDispatchMode.Inline : HyperDispatchMode.Adaptive;
     // `--hyper-diag=raw|context`: benchmark-only short circuits (see HyperDiagnosticMode).
     Enum.TryParse<HyperDiagnosticMode>(builder.Configuration["hyper-diag"], ignoreCase: true, out var diag);
     builder.WebHost.UseHyper(o => (o.DispatchMode, o.DiagnosticMode) = (dispatch, diag));
 }
 
 var app = builder.Build();
+
+// After routing (WebApplication adds UseRouting before user middleware): requests for endpoints that
+// adaptive dispatch demoted leave the hyper thread before the endpoint runs. No-op on Kestrel.
+if (useHyper && app.Configuration.GetValue("hyper-dispatch-middleware", defaultValue: true))
+    app.UseHyperDispatch();
 
 if (app.Configuration.GetValue<bool>("stats"))
     app.MapStats();
@@ -58,7 +63,8 @@ app.MapPost("/greet", (GreetRequest req) => Results.Ok(new GreetResponse($"Hi, {
 app.MapGet("/boom", string () => throw new InvalidOperationException("boom"));
 
 // Synchronously blocking endpoint, to exercise dispatch modes (do not do this in real code).
-app.MapGet("/block/{ms:int}", (int ms) =>
+// The optional tag makes every path unique (e.g. /block/20/x123) like slugs in real routes.
+app.MapGet("/block/{ms:int}/{tag?}", (int ms) =>
 {
     Thread.Sleep(Math.Clamp(ms, 0, 1000));
     return Results.Text("blocked");

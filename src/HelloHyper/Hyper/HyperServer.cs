@@ -204,22 +204,25 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
     {
         // Read the key before processing: the context may be reused as soon as it completes.
         var (method, path) = (context.Method, context.Path);
-        var slot = AdaptiveDispatch.SlotOf(method, path);
+        var pathSlot = AdaptiveDispatch.PathSlot(method, path);
         var start = Stopwatch.GetTimestamp();
 
-        if (!adaptive.ShouldRunInline(slot, start))
+        // Before routing: the path key, or the endpoint it last led to, is demoted.
+        if (!adaptive.ShouldRunInline(pathSlot, start))
         {
             ThreadPool.UnsafeQueueUserWorkItem(context, preferLocal: false);
             return;
         }
 
+        context.RunningInline = true;
         var gcBefore = GC.CollectionCount(0);
         var jitBefore = JitInfo.GetCompilationTime(currentThread: true);
-        _ = context.ProcessAsync();
+        _ = context.ProcessAsync(out var endpoint, out var leftHyperThread);
         var end = Stopwatch.GetTimestamp();
-        // A GC during the request stalls every thread: not the endpoint's fault, drop the sample.
-        if (GC.CollectionCount(0) != gcBefore) return;
-        adaptive.Record(slot, end - start, JitInfo.GetCompilationTime(currentThread: true) - jitBefore, end, method, path);
+        // Moved to the thread pool after routing (UseHyperDispatch): not a sample of the endpoint.
+        // A GC during the request stalls every thread: not the endpoint's fault either.
+        if (leftHyperThread || GC.CollectionCount(0) != gcBefore) return;
+        adaptive.Record(pathSlot, endpoint, end - start, JitInfo.GetCompilationTime(currentThread: true) - jitBefore, end, method, path);
     }
 
     private HyperHttpContext<TContext> Rent()
@@ -237,7 +240,7 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
             Interlocked.Decrement(ref _pooled);
             return ctx;
         }
-        return new HyperHttpContext<TContext>(_application, _logger, _return);
+        return new HyperHttpContext<TContext>(_application, _logger, _return, _adaptive);
     }
 
     private void Return(HyperHttpContext<TContext> ctx)
@@ -258,10 +261,10 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
 
 public sealed class HyperServerOptions
 {
-    /// <summary>Where the ASP.NET Core pipeline runs (default: .NET thread pool).</summary>
-    public HyperDispatchMode DispatchMode { get; set; } = HyperDispatchMode.ThreadPool;
+    /// <summary>Where the ASP.NET Core pipeline runs (default: adaptive).</summary>
+    public HyperDispatchMode DispatchMode { get; set; } = HyperDispatchMode.Adaptive;
 
-    /// <summary>Shortcut for <see cref="HyperDispatchMode.Inline"/>.</summary>
+    /// <summary>Shortcut: true selects <see cref="HyperDispatchMode.Inline"/>, false <see cref="HyperDispatchMode.ThreadPool"/>.</summary>
     public bool InlineDispatch
     {
         get => DispatchMode == HyperDispatchMode.Inline;
@@ -290,7 +293,10 @@ public enum HyperDispatchMode
     /// <summary>Run every request on the hyper thread until its first real await (fastest; blocking code stalls hyper).</summary>
     Inline,
 
-    /// <summary>Inline by default; (method, path) keys that hold the hyper thread too long move to the thread pool.</summary>
+    /// <summary>
+    /// Default. Inline by default; endpoints whose requests keep holding hyper threads move to the
+    /// thread pool (keyed by endpoint after routing, by normalized path before it).
+    /// </summary>
     Adaptive,
 }
 
