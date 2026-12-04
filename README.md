@@ -16,7 +16,8 @@ src/HelloHyper/
   Hyper/KnownStrings.cs       interning of methods, header names and header values
   Hyper/Native.cs             P/Invoke (LibraryImport), ref struct interop types, [UnmanagedCallersOnly] callback
   Diagnostics.cs              /_stats endpoint (--stats=true): allocations, GC pauses, CPU, thread pool, memory
-Dockerfile                    Linux image: the app (hyper or Kestrel) + the pure-Rust baseline
+  Json.cs                     records + source-generated JSON context (Native AOT compatible)
+Dockerfile                    Linux image: the app (JIT and Native AOT builds, hyper or Kestrel) + the pure-Rust baseline
 bench/bench.sh                containerized wrk benchmark (Linux), see below
 bench/profile.sh              perf (cpu-clock) profile of the server under wrk load, with .NET JIT symbols
 ```
@@ -38,6 +39,8 @@ In a container (Docker or Podman):
 podman build -t localhost/hyper-dotnet:latest .
 podman run --rm -p 7878:7878 localhost/hyper-dotnet:latest                    # hyper
 podman run --rm -p 7878:7878 localhost/hyper-dotnet:latest --server=kestrel   # Kestrel
+# Native AOT, Rust library statically linked into the executable (or /app-aot-dyn/HelloHyper with the .so)
+podman run --rm -p 7878:7878 --entrypoint /app-aot/HelloHyper localhost/hyper-dotnet:latest --urls=http://0.0.0.0:7878
 ```
 
 Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSON), `POST /greet` (JSON body),
@@ -48,6 +51,7 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | option | effect |
 |---|---|
 | `--server=kestrel` | stock Kestrel instead of hyper (for comparison) |
+| `-p:PublishAot=true -r <rid>` | Native AOT publish; add `-p:HyperStaticLink=true` to link the Rust static library into the executable (`DirectPInvoke`, no `dlopen`); linux-x64 targets `x86-64-v3` (AVX2) by default |
 | `--hyper-inline=true` | run the ASP.NET Core pipeline directly on hyper worker threads (no thread pool hop) |
 | `--stats=true` | expose `GET /_stats` |
 | `--hyper-diag=raw` | benchmark only: the .NET callback answers statically (FFI + Rust glue cost) |
@@ -72,7 +76,8 @@ bash bench/bench.sh --engine podman --no-build --rounds 2 --duration 8s --warmup
     --targets "kestrel hyper-inline hyper-inline+percore pure-hyper+percore"
 ```
 
-Targets: `kestrel`, `hyper`, `hyper-inline`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, `volga` (calibration, needs
+Targets: `kestrel`, `hyper`, `hyper-inline`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
+`hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
 the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+wks`, `+nodatas`, `+gen0-64m`,
 `+short`.
 
@@ -143,6 +148,27 @@ Takeaways:
 - GC is not the bottleneck: 13 vs 460 gen0 collections per run give the same CPU per request.
 - Memory: hyper-inline ~40 MB vs Kestrel ~53–61 MB; pure hyper ~6 MB.
 - Rust-side allocations per keep-alive request: 1 (copy of the response body).
+
+JIT vs Native AOT (same session, 3 rounds; .NET allocations per request: hyper 1115 B, Kestrel 1131 B):
+
+| target | req/s | p99 | CPU / request | memory |
+|---|---|---|---|---|
+| `kestrel` (JIT) | 273k | 2.7 ms | 32.9 µs | 53 MB |
+| `kestrel-aot` | 260k | 2.7 ms | 35.1 µs | 49 MB |
+| `hyper-inline` (JIT) | 256k | 2.6 ms | 41.3 µs | 40 MB |
+| `hyper-inline-aot` (static Rust) | 238k | 2.7 ms | 45.1 µs | 22 MB |
+| `hyper-inline-aot-dyn` (Rust `.so`) | 226k | 3.1 ms | 47.3 µs | 23 MB |
+| `hyper-inline+percore+pin` (JIT) | **300k** | 3.9 ms | 37.4 µs | 39 MB |
+| `hyper-inline-aot+percore+pin` | 259k | 4.5 ms | 43.7 µs | 22 MB |
+
+- Native AOT costs CPU for both servers (no Dynamic PGO: interface and generic virtual dispatch —
+  `RhpInterfaceDispatch1`, `GVMLookupForSlot` — dominate the managed profile), more so for hyper whose bridge goes
+  through `IFeatureCollection`. Targeting AVX2 (`x86-64-v3`) instead of the default baseline ISA narrows the gap.
+- Static linking removes `__tls_get_addr` (the `.so` uses the general-dynamic TLS model) and P/Invoke stubs:
+  ~2 µs and ~5% req/s vs the AOT build that loads the `.so`.
+- AOT halves memory: hyper-inline 22 MB vs 40 MB (JIT) vs Kestrel 49–53 MB.
+- Best throughput so far: JIT + thread-per-core + pinning, ~10% above Kestrel, at ~14% more CPU per request and a
+  higher p99.
 
 On Windows (load generator on the same machine, loopback) 70–80% of server CPU per request is kernel time for every
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in

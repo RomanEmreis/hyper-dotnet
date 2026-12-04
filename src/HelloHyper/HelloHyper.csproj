@@ -10,15 +10,49 @@
     <RustLibName Condition="$([MSBuild]::IsOSPlatform('Windows'))">hyper_server.dll</RustLibName>
     <RustLibName Condition="$([MSBuild]::IsOSPlatform('Linux'))">libhyper_server.so</RustLibName>
     <RustLibName Condition="$([MSBuild]::IsOSPlatform('OSX'))">libhyper_server.dylib</RustLibName>
+    <RustStaticLibName Condition="$([MSBuild]::IsOSPlatform('Windows'))">hyper_server.lib</RustStaticLibName>
+    <RustStaticLibName Condition="!$([MSBuild]::IsOSPlatform('Windows'))">libhyper_server.a</RustStaticLibName>
   </PropertyGroup>
 
-  <!-- Build the Rust cdylib before compiling C# and ship it next to the app.
-       Container builds pass -p:SkipCargoBuild=true -p:RustTargetDir=<dir with a prebuilt library>. -->
+  <!-- Native AOT (dotnet publish -r <rid> -p:PublishAot=true).
+       With -p:HyperStaticLink=true the Rust static library is linked into the executable
+       (DirectPInvoke, no dlopen); otherwise the shared library is loaded at runtime. -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <!-- Keep runtime events so /_stats can measure GC pauses like in the JIT build. -->
+    <EventSourceSupport>true</EventSourceSupport>
+    <!-- The JIT targets the actual CPU; AOT defaults to a conservative baseline ISA.
+         x86-64-v3 = AVX2 (override with -p:IlcInstructionSet=... if the target lacks it). -->
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' And '$(RuntimeIdentifier)' == 'linux-x64'">x86-64-v3</IlcInstructionSet>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true' And '$(HyperStaticLink)' == 'true'">
+    <DirectPInvoke Include="hyper_server" />
+    <NativeLibrary Include="$(RustTargetDir)\$(RustStaticLibName)" />
+  </ItemGroup>
+
+  <!-- Native libraries the Rust standard library needs (rustc - -print native-static-libs). -->
+  <ItemGroup Condition="'$(PublishAot)' == 'true' And '$(HyperStaticLink)' == 'true' And !$([MSBuild]::IsOSPlatform('Windows'))">
+    <LinkerArg Include="-lgcc_s" />
+    <LinkerArg Include="-lutil" />
+    <LinkerArg Include="-lrt" />
+    <LinkerArg Include="-lpthread" />
+    <LinkerArg Include="-lm" />
+    <LinkerArg Include="-ldl" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true' And '$(HyperStaticLink)' == 'true' And $([MSBuild]::IsOSPlatform('Windows'))">
+    <NativeLibrary Include="userenv.lib" />
+    <NativeLibrary Include="ntdll.lib" />
+    <NativeLibrary Include="dbghelp.lib" />
+  </ItemGroup>
+
+  <!-- Build the Rust library before compiling C# and ship it next to the app.
+       Container builds pass -p:SkipCargoBuild=true -p:RustTargetDir=<dir with prebuilt libraries>. -->
   <Target Name="CargoBuild" BeforeTargets="BeforeBuild" Condition="'$(SkipCargoBuild)' != 'true'">
     <Exec Command="cargo build --release" WorkingDirectory="$(RustCrateDir)" />
   </Target>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(HyperStaticLink)' != 'true'">
     <None Include="$(RustTargetDir)\$(RustLibName)" Link="$(RustLibName)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 

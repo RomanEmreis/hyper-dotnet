@@ -34,6 +34,8 @@ Usage: bench/bench.sh [options]
                              kestrel | hyper | hyper-inline | pure-hyper
                              hyper-raw  (.NET callback answers statically: FFI + Rust glue cost)
                              hyper-ctx  (pooled context, no ASP.NET Core pipeline)
+                             kestrel-aot | hyper-aot | hyper-inline-aot  (Native AOT, Rust linked statically)
+                             hyper-inline-aot-dyn  (Native AOT, Rust loaded from libhyper_server.so)
                              volga      (localhost/volga-bench:latest from
                                          https://github.com/RomanEmreis/volga-benchmark, calibration)
                              modifiers: +percore +reuseport +pin +workers-N +backlog-N   (hyper runtime)
@@ -75,6 +77,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not available on PATH."
+AOT_ARGS=(--urls=http://0.0.0.0:7878 --Logging:LogLevel:Default=Warning)
+
 # Resolves a target name (base[+modifier...]) into image, entrypoint, args and env.
 target_spec() {
     local base="${1%%+*}" mods="" m
@@ -88,6 +92,11 @@ target_spec() {
         hyper-raw)    args=(--hyper-diag=raw); dotnet=false ;;
         pure-hyper)   entry=(--entrypoint /usr/local/bin/hyper-serve); args=(0.0.0.0:7878); dotnet=false ;;
         volga)        image="localhost/volga-bench:latest"; args=(); dotnet=false ;;
+        # Native AOT builds; the entrypoint is replaced, so pass --urls and logging explicitly.
+        kestrel-aot)          entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --server=kestrel --stats=true) ;;
+        hyper-aot)            entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --stats=true) ;;
+        hyper-inline-aot)     entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true --stats=true) ;;
+        hyper-inline-aot-dyn) entry=(--entrypoint /app-aot-dyn/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true --stats=true) ;;
         *) return 1 ;;
     esac
     local IFS='+'

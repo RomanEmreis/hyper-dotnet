@@ -18,24 +18,22 @@ public static class Diagnostics
         {
             using var p = Process.GetCurrentProcess();
             var (count, totalMs, maxMs) = pauses.Snapshot();
-            return new
-            {
-                allocatedBytes = GC.GetTotalAllocatedBytes(precise: true),
-                gen0 = GC.CollectionCount(0),
-                gen1 = GC.CollectionCount(1),
-                gen2 = GC.CollectionCount(2),
-                gcPauses = count,
-                gcPauseTotalMs = totalMs,
-                gcPauseMaxMs = maxMs,
-                gcHeapBytes = GC.GetGCMemoryInfo().HeapSizeBytes,
-                cpuMs = p.TotalProcessorTime.TotalMilliseconds,
-                workingSetBytes = p.WorkingSet64,
-                privateBytes = p.PrivateMemorySize64,
-                peakWorkingSetBytes = p.PeakWorkingSet64,
-                threads = p.Threads.Count,
-                threadPoolWorkItems = ThreadPool.CompletedWorkItemCount,
-                lockContentions = Monitor.LockContentionCount,
-            };
+            return new StatsSnapshot(
+                AllocatedBytes: GC.GetTotalAllocatedBytes(precise: true),
+                Gen0: GC.CollectionCount(0),
+                Gen1: GC.CollectionCount(1),
+                Gen2: GC.CollectionCount(2),
+                GcPauses: count,
+                GcPauseTotalMs: totalMs,
+                GcPauseMaxMs: maxMs,
+                GcHeapBytes: GC.GetGCMemoryInfo().HeapSizeBytes,
+                CpuMs: p.TotalProcessorTime.TotalMilliseconds,
+                WorkingSetBytes: p.WorkingSet64,
+                PrivateBytes: p.PrivateMemorySize64,
+                PeakWorkingSetBytes: p.PeakWorkingSet64,
+                Threads: p.Threads.Count,
+                ThreadPoolWorkItems: ThreadPool.CompletedWorkItemCount,
+                LockContentions: Monitor.LockContentionCount);
         });
     }
 

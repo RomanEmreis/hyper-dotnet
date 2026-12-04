@@ -33,6 +33,7 @@ mkdir -p "$OUT"
 
 base="${TARGET%%+*}"; mods=""; [[ "$TARGET" == *+* ]] && mods="${TARGET#*+}"
 entry=(); envs=()
+AOT_ARGS=(--urls=http://0.0.0.0:7878 --Logging:LogLevel:Default=Warning)
 case "$base" in
     kestrel)      args=(--server=kestrel) ;;
     hyper)        args=() ;;
@@ -40,6 +41,9 @@ case "$base" in
     hyper-raw)    args=(--hyper-diag=raw) ;;
     hyper-ctx)    args=(--hyper-diag=context) ;;
     pure-hyper)   entry=(--entrypoint /usr/local/bin/hyper-serve); args=(0.0.0.0:7878) ;;
+    kestrel-aot)          entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --server=kestrel) ;;
+    hyper-inline-aot)     entry=(--entrypoint /app-aot/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true) ;;
+    hyper-inline-aot-dyn) entry=(--entrypoint /app-aot-dyn/HelloHyper); args=("${AOT_ARGS[@]}" --hyper-inline=true) ;;
     *) echo "Unknown target '$TARGET'" >&2; exit 1 ;;
 esac
 IFS='+' read -r -a mod_list <<<"$mods"

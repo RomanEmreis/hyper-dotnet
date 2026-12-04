@@ -4,6 +4,9 @@ using Microsoft.AspNetCore.Hosting.Server;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Source-generated JSON metadata: required for Native AOT, used by both builds.
+builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));
+
 // `dotnet run -- --server=kestrel` to compare with the stock server,
 // `--hyper-inline=true` to run the pipeline directly on hyper threads.
 if (!string.Equals(builder.Configuration["server"], "kestrel", StringComparison.OrdinalIgnoreCase))
@@ -42,18 +45,14 @@ app.MapGet("/", (IServer server) => $"Hello World from ASP.NET Core on {server.G
 // Same workload as TechEmpower plaintext / volga-benchmark.
 app.MapGet("/plaintext", () => Results.Text("Hello, World!"));
 
-app.MapGet("/hello/{name}", (string name, HttpContext ctx) => Results.Ok(new
-{
-    message = $"Hello, {name}!",
-    remote = ctx.Connection.RemoteIpAddress?.ToString(),
-    protocol = ctx.Request.Protocol,
-    query = ctx.Request.QueryString.Value,
-}));
+app.MapGet("/hello/{name}", (string name, HttpContext ctx) => Results.Ok(new HelloResponse(
+    Message: $"Hello, {name}!",
+    Remote: ctx.Connection.RemoteIpAddress?.ToString(),
+    Protocol: ctx.Request.Protocol,
+    Query: ctx.Request.QueryString.Value)));
 
-app.MapPost("/greet", (GreetRequest req) => Results.Ok(new { greeting = $"Hi, {req.Name}!" }));
+app.MapPost("/greet", (GreetRequest req) => Results.Ok(new GreetResponse($"Hi, {req.Name}!")));
 
 app.MapGet("/boom", string () => throw new InvalidOperationException("boom"));
 
 app.Run();
-
-record GreetRequest(string Name);

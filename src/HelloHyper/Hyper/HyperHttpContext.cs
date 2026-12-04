@@ -206,12 +206,21 @@ internal sealed class HyperHttpContext<TContext> :
         _responder = 0;
         if (responder == 0) return;
 
+        // Enumerate the concrete HeaderDictionary (struct enumerator: no boxing, no interface
+        // dispatch). If the app replaced Response.Headers, copy its content over first.
+        var headersDict = _responseHeaders;
+        if (includeBody && !ReferenceEquals(ResponseHeaders, _responseHeaders))
+        {
+            foreach (var (name, values) in ResponseHeaders)
+                headersDict[name] = values;
+        }
+
         // Pass 1: count header lines and their encoded size.
         var count = 0;
         var totalBytes = 0;
         if (includeBody)
         {
-            foreach (var (name, values) in ResponseHeaders)
+            foreach (var (name, values) in headersDict)
             {
                 foreach (var v in values)
                 {
@@ -239,7 +248,7 @@ internal sealed class HyperHttpContext<TContext> :
                 var pos = 0;
                 if (includeBody)
                 {
-                    foreach (var (name, values) in ResponseHeaders)
+                    foreach (var (name, values) in headersDict)
                     {
                         foreach (var v in values)
                         {
