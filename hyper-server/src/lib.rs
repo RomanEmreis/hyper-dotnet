@@ -28,7 +28,7 @@ use std::{
     pin::Pin,
     slice,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
     task::{Context, Poll, Waker},
@@ -171,40 +171,82 @@ pub struct HsServer {
 enum Backend {
     /// One multi-threaded tokio runtime with a single listener (work stealing).
     Shared { runtime: Runtime, accept_task: JoinHandle<()> },
-    /// Thread-per-core: N single-threaded runtimes, each with its own SO_REUSEPORT
-    /// listener; a connection lives on one thread from accept to close.
+    /// Thread-per-core: single-threaded runtimes; a connection lives on one thread
+    /// from accept to close (acceptor thread first, then workers).
     PerCore { threads: Vec<std::thread::JoinHandle<()>> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeMode {
+    /// Multi-threaded tokio runtime with work stealing.
+    Shared,
+    /// Thread-per-core; an acceptor thread hands each connection to the worker with the
+    /// fewest active connections (balanced, works on every platform).
+    PerCore,
+    /// Thread-per-core; every worker has its own SO_REUSEPORT listener and the kernel
+    /// hashes connections to them (Unix only; can be unbalanced with few connections).
+    PerCoreReusePort,
+}
+
 /// Experimental knobs, read from environment variables at `hs_start`:
-///   HYPER_RUNTIME=shared|per-core  (per-core needs SO_REUSEPORT, i.e. Unix; default: shared)
+///   HYPER_RUNTIME=shared|per-core|per-core-reuseport  (default: shared)
 ///   HYPER_WORKERS=N                (default: available parallelism)
 ///   HYPER_BACKLOG=N                (listen backlog, default: 1024)
+///   HYPER_PIN=1                    (per-core modes: pin worker i to the i-th allowed CPU)
 struct Config {
-    per_core: bool,
+    mode: RuntimeMode,
     workers: Option<usize>,
+    pin: bool,
     backlog: u32,
 }
 
 impl Config {
     fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let per_core = var("HYPER_RUNTIME").is_some_and(|v| v.eq_ignore_ascii_case("per-core"));
+        let mut mode = match var("HYPER_RUNTIME").map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("per-core") => RuntimeMode::PerCore,
+            Some("per-core-reuseport") => RuntimeMode::PerCoreReusePort,
+            _ => RuntimeMode::Shared,
+        };
+        if mode == RuntimeMode::PerCoreReusePort && !cfg!(unix) {
+            eprintln!("[hyper_server] per-core-reuseport needs SO_REUSEPORT (Unix); using per-core");
+            mode = RuntimeMode::PerCore;
+        }
         let config = Self {
-            per_core: per_core && cfg!(unix),
+            mode,
             workers: var("HYPER_WORKERS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            pin: var("HYPER_PIN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             backlog: var("HYPER_BACKLOG").and_then(|v| v.parse().ok()).unwrap_or(1024),
         };
-        if per_core && !config.per_core {
-            eprintln!("[hyper_server] HYPER_RUNTIME=per-core needs SO_REUSEPORT (Unix); using shared runtime");
-        }
         eprintln!(
-            "[hyper_server] runtime={} workers={} backlog={}",
-            if config.per_core { "per-core" } else { "shared" },
+            "[hyper_server] runtime={} workers={} backlog={} pin={}",
+            match mode {
+                RuntimeMode::Shared => "shared",
+                RuntimeMode::PerCore => "per-core",
+                RuntimeMode::PerCoreReusePort => "per-core-reuseport",
+            },
             config.workers.map_or_else(|| "auto".to_string(), |n| n.to_string()),
-            config.backlog
-        );
+            config.backlog,
+            config.pin        );
         config
+    }
+
+    fn worker_count(&self) -> usize {
+        self.workers
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
+    /// CPU for worker `index` when pinning is enabled (CPUs from the process affinity mask).
+    fn core_for(&self, cores: &Option<Vec<core_affinity::CoreId>>, index: usize) -> Option<core_affinity::CoreId> {
+        cores.as_ref().filter(|c| self.pin && !c.is_empty()).map(|c| c[index % c.len()])
+    }
+}
+
+fn pin_current_thread(core: Option<core_affinity::CoreId>) {
+    if let Some(core) = core {
+        if !core_affinity::set_for_current(core) {
+            eprintln!("[hyper_server] failed to pin thread to CPU {}", core.id);
+        }
     }
 }
 
@@ -246,10 +288,10 @@ pub unsafe extern "C" fn hs_start(
         let config = Config::from_env();
         let handler = Handler { callback, user_data };
         let (tx, rx) = watch::channel(None);
-        let started = if config.per_core {
-            start_per_core(addr, &config, handler, rx)
-        } else {
-            start_shared(addr, &config, handler, rx)
+        let started = match config.mode {
+            RuntimeMode::Shared => start_shared(addr, &config, handler, rx),
+            RuntimeMode::PerCore => start_per_core_balanced(addr, &config, handler, rx),
+            RuntimeMode::PerCoreReusePort => start_per_core_reuseport(addr, &config, handler, rx),
         };
 
         match started {
@@ -288,15 +330,14 @@ fn start_shared(
     Ok((Backend::Shared { runtime, accept_task }, local_addr))
 }
 
-fn start_per_core(
+fn start_per_core_reuseport(
     addr: SocketAddr,
     config: &Config,
     handler: Handler,
     shutdown: watch::Receiver<Option<Duration>>,
 ) -> Result<(Backend, SocketAddr), i32> {
-    let workers = config
-        .workers
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let workers = config.worker_count();
+    let cores = config.pin.then(core_affinity::get_core_ids).flatten();
     let mut threads = Vec::with_capacity(workers);
     let mut local_addr = addr;
 
@@ -315,9 +356,11 @@ fn start_per_core(
             local_addr = listener.local_addr().unwrap_or(addr);
         }
         let shutdown = shutdown.clone();
+        let core = config.core_for(&cores, i);
         let thread = std::thread::Builder::new()
             .name(format!("hyper-core-{i}"))
             .spawn(move || {
+                pin_current_thread(core);
                 runtime.block_on(accept_loop(listener, local_addr, handler, shutdown));
                 runtime.shutdown_timeout(Duration::from_secs(1));
             })
@@ -328,6 +371,67 @@ fn start_per_core(
         threads.push(thread);
     }
     Ok((Backend::PerCore { threads }, local_addr))
+}
+
+fn start_per_core_balanced(
+    addr: SocketAddr,
+    config: &Config,
+    handler: Handler,
+    shutdown: watch::Receiver<Option<Duration>>,
+) -> Result<(Backend, SocketAddr), i32> {
+    let count = config.worker_count();
+    // Workers run until the acceptor has drained connections and flips `stop`.
+    // If start-up fails midway, dropping `stop_tx` ends the workers that already started.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut threads = Vec::with_capacity(count + 1);
+    let mut handles = Vec::with_capacity(count);
+    let cores = config.pin.then(core_affinity::get_core_ids).flatten();
+
+    for i in 0..count {
+        let runtime = new_current_thread_runtime()?;
+        handles.push(runtime.handle().clone());
+        let mut stop = stop_rx.clone();
+        let core = config.core_for(&cores, i);
+        threads.push(spawn_thread(format!("hyper-core-{i}"), move || {
+            pin_current_thread(core);
+            // Connections are spawned onto this runtime by the acceptor; block_on drives them.
+            runtime.block_on(async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            });
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        })?);
+    }
+
+    let acceptor = new_current_thread_runtime()?;
+    let listener = acceptor.block_on(bind_listener(addr, config.backlog, false)).map_err(|e| {
+        eprintln!("[hyper_server] failed to bind {addr}: {e}");
+        HS_ERR_BIND
+    })?;
+    let local_addr = listener.local_addr().unwrap_or(addr);
+    let workers = Workers { handles, loads: (0..count).map(|_| AtomicUsize::new(0)).collect() };
+
+    // The acceptor is joined first on stop: it drains connections, then stops the workers.
+    threads.insert(0, spawn_thread("hyper-acceptor".to_string(), move || {
+        acceptor.block_on(accept_loop_balanced(listener, local_addr, handler, shutdown, workers));
+        let _ = stop_tx.send(true);
+        acceptor.shutdown_timeout(Duration::from_secs(1));
+    })?);
+
+    Ok((Backend::PerCore { threads }, local_addr))
+}
+
+fn new_current_thread_runtime() -> Result<Runtime, i32> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
+        eprintln!("[hyper_server] failed to build runtime: {e}");
+        HS_ERR_RUNTIME
+    })
+}
+
+fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<std::thread::JoinHandle<()>, i32> {
+    std::thread::Builder::new().name(name).spawn(f).map_err(|e| {
+        eprintln!("[hyper_server] failed to spawn thread: {e}");
+        HS_ERR_RUNTIME
+    })
 }
 
 async fn bind_listener(addr: SocketAddr, backlog: u32, reuse_port: bool) -> std::io::Result<TcpListener> {
@@ -510,14 +614,8 @@ impl ConnCtx {
     }
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    local_addr: SocketAddr,
-    handler: Handler,
-    mut shutdown: watch::Receiver<Option<Duration>>,
-) {
-    let graceful = GracefulShutdown::new();
-    let local = HsSocketAddr::from(local_addr);
+/// HTTP/1 settings shared by all runtime modes.
+fn http1_builder() -> http1::Builder {
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -530,6 +628,96 @@ async fn accept_loop(
         // the request still references the read buffer, so that read allocates a new
         // 8 KiB buffer per request. We don't propagate disconnects to .NET anyway.
         .half_close(true);
+    builder
+}
+
+fn new_conn_ctx(handler: Handler, remote: SocketAddr, local: HsSocketAddr) -> Arc<ConnCtx> {
+    Arc::new(ConnCtx {
+        handler,
+        id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+        remote: remote.into(),
+        local,
+        cache: Mutex::default(),
+    })
+}
+
+/// Per-core worker runtimes and their active connection counts.
+struct Workers {
+    handles: Vec<tokio::runtime::Handle>,
+    loads: Arc<[AtomicUsize]>,
+}
+
+impl Workers {
+    fn least_loaded(&self) -> usize {
+        // `min_by_key` returns the first minimum, so ties fill workers in order.
+        self.loads.iter().enumerate().min_by_key(|(_, l)| l.load(Ordering::Relaxed)).map_or(0, |(i, _)| i)
+    }
+}
+
+/// Accepts on one thread and hands each connection to the least-loaded worker runtime,
+/// where it stays until closed (no work stealing, no per-request thread hops).
+async fn accept_loop_balanced(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    handler: Handler,
+    mut shutdown: watch::Receiver<Option<Duration>>,
+    workers: Workers,
+) {
+    let graceful = GracefulShutdown::new();
+    let local = HsSocketAddr::from(local_addr);
+    let builder = Arc::new(http1_builder());
+
+    loop {
+        tokio::select! {
+            res = listener.accept() => {
+                let (stream, remote) = match res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("[hyper_server] accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                // Deregister from the acceptor; the worker registers it with its own reactor.
+                let Ok(stream) = stream.into_std() else { continue };
+
+                let i = workers.least_loaded();
+                workers.loads[i].fetch_add(1, Ordering::Relaxed);
+                let loads = workers.loads.clone();
+                let watcher = graceful.watcher();
+                let builder = builder.clone();
+                let ctx = new_conn_ctx(handler, remote, local);
+
+                workers.handles[i].spawn(async move {
+                    if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
+                        let svc = service_fn(move |req| handle(req, ctx.clone()));
+                        let _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), svc)).await;
+                    }
+                    loads[i].fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            _ = shutdown.changed() => break,
+        }
+    }
+    let timeout = (*shutdown.borrow()).unwrap_or(Duration::ZERO);
+
+    drop(listener);
+    tokio::select! {
+        _ = graceful.shutdown() => {}
+        _ = tokio::time::sleep(timeout) => {}
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    handler: Handler,
+    mut shutdown: watch::Receiver<Option<Duration>>,
+) {
+    let graceful = GracefulShutdown::new();
+    let local = HsSocketAddr::from(local_addr);
+    let builder = http1_builder();
 
     loop {
         tokio::select! {
@@ -544,13 +732,7 @@ async fn accept_loop(
                 };
                 let _ = stream.set_nodelay(true);
 
-                let ctx = Arc::new(ConnCtx {
-                    handler,
-                    id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-                    remote: remote.into(),
-                    local,
-                    cache: Mutex::default(),
-                });
+                let ctx = new_conn_ctx(handler, remote, local);
                 let svc = service_fn(move |req| handle(req, ctx.clone()));
                 let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc));
                 tokio::spawn(async move {

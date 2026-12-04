@@ -3,4 +3,6 @@
 **/obj
 .git
 .vs
+bench
 bench-results
+*.md

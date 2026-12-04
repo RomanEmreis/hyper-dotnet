@@ -36,7 +36,7 @@ Usage: bench/bench.sh [options]
                              hyper-ctx  (pooled context, no ASP.NET Core pipeline)
                              volga      (localhost/volga-bench:latest from
                                          https://github.com/RomanEmreis/volga-benchmark, calibration)
-                             modifiers: +percore +workers-N +backlog-N   (hyper runtime / listener)
+                             modifiers: +percore +reuseport +pin +workers-N +backlog-N   (hyper runtime)
                                         +wks +nodatas +gen0-64m          (.NET GC)
                                         +short  (answer from the first middleware, no endpoint)
                              e.g. "kestrel hyper-inline hyper-inline+percore+nodatas"
@@ -93,7 +93,9 @@ target_spec() {
     local IFS='+'
     for m in $mods; do
         case "$m" in
-            percore)    envs+=(-e HYPER_RUNTIME=per-core) ;;
+            percore)    envs+=(-e HYPER_RUNTIME=per-core) ;;                 # balanced acceptor
+            reuseport)  envs+=(-e HYPER_RUNTIME=per-core-reuseport) ;;       # SO_REUSEPORT per worker
+            pin)        envs+=(-e HYPER_PIN=1) ;;                            # pin per-core workers to CPUs
             workers-*)  envs+=(-e "HYPER_WORKERS=${m#workers-}") ;;
             backlog-*)  envs+=(-e "HYPER_BACKLOG=${m#backlog-}") ;;
             wks)        envs+=(-e DOTNET_gcServer=0) ;;

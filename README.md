@@ -18,6 +18,7 @@ src/HelloHyper/
   Diagnostics.cs              /_stats endpoint (--stats=true): allocations, GC pauses, CPU, thread pool, memory
 Dockerfile                    Linux image: the app (hyper or Kestrel) + the pure-Rust baseline
 bench/bench.sh                containerized wrk benchmark (Linux), see below
+bench/profile.sh              perf (cpu-clock) profile of the server under wrk load, with .NET JIT symbols
 ```
 
 ## Running
@@ -52,7 +53,9 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | `--hyper-diag=raw` | benchmark only: the .NET callback answers statically (FFI + Rust glue cost) |
 | `--hyper-diag=context` | benchmark only: pooled context + response, no ASP.NET Core pipeline |
 | `--short-circuit=true` | benchmark only: `/plaintext` is answered by the first middleware (no endpoint) |
-| `HYPER_RUNTIME=per-core` | thread-per-core: one single-threaded tokio runtime and `SO_REUSEPORT` listener per CPU (Unix) |
+| `HYPER_RUNTIME=per-core` | thread-per-core: an acceptor hands each connection to the single-threaded tokio runtime with the fewest connections (all platforms) |
+| `HYPER_RUNTIME=per-core-reuseport` | thread-per-core with one `SO_REUSEPORT` listener per worker (Unix) |
+| `HYPER_PIN=1` | per-core modes: pin worker i to the i-th allowed CPU |
 | `HYPER_WORKERS=N`, `HYPER_BACKLOG=N` | number of hyper workers, listen backlog |
 
 ## Benchmarks
@@ -70,8 +73,11 @@ bash bench/bench.sh --engine podman --no-build --rounds 2 --duration 8s --warmup
 ```
 
 Targets: `kestrel`, `hyper`, `hyper-inline`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, `volga` (calibration, needs
-the volga-benchmark image). Modifiers: `+percore`, `+workers-N`, `+backlog-N`, `+wks`, `+nodatas`, `+gen0-64m`,
+the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+wks`, `+nodatas`, `+gen0-64m`,
 `+short`.
+
+Profiling (`bash bench/profile.sh hyper-inline 8`) samples the server with perf in a privileged container that shares
+its PID namespace; .NET JIT frames are resolved via `DOTNET_PerfMapEnabled=3` (W^X disabled for the run).
 
 Other tools:
 
@@ -101,18 +107,40 @@ Experiments:
 
 | variant | result |
 |---|---|
-| `+percore` (thread-per-core) | pure-hyper +14% (445k), raw +24% (441k), hyper-inline +22% (287–293k, 37.8 µs CPU): **on par with or ahead of Kestrel in req/s**, still more CPU per request, p99 worse (5–7 ms vs ~3 ms) without work stealing |
+| `+percore` (thread-per-core) | throughput gains vary between runs and machine states: pure-hyper +14–43%, hyper-inline 0–22%; p50 drops, but p99 grows to 9–15 ms |
+| `+pin` | pure-hyper +20% over unpinned per-core (439k, 22.0 µs CPU); no effect with .NET; p99 stays high |
+| balanced acceptor vs `+reuseport` | same p99: the tail is not caused by uneven connection hashing |
 | `+backlog-4096` | no effect (persistent connections) |
 | `+nodatas`, `+gen0-64m` | gen0 collections drop from ~460 to 13–40 per run, CPU per request unchanged; memory grows to 229 / 101 MB |
 | `+wks` | slightly better (40.2 µs, 266k), within noise |
 | thread pool dispatch vs inline | 1.00 vs 0.00 thread pool work items per request, almost the same CPU on Linux |
 
+The layer table above is only indicative: kernel cost is not constant per layer (see profiling below), so
+subtracting rows overstates the cost of the upper layers.
+
+Profile (perf, `bench/profile.sh`), µs per request derived from sample shares and measured CPU per request:
+
+| | kernel w/o wakeups | waking `wrk` | JIT (managed) | hyper + tokio | CoreCLR | libc + ld |
+|---|---|---|---|---|---|---|
+| pure-hyper | 12.7 | 4.1 | — | 4.2 | — | 0.9 |
+| hyper-inline | 15.5 | 8.3 | 9.8 | 6.7 | 1.4 | 2.1 |
+| Kestrel | 13.8 | 4.1 | 11.1 (incl. transport) | — | 2.9 | 1.2 |
+
 Takeaways:
 
-- hyper itself is cheaper than Kestrel's whole stack, and the FFI bridge costs ~5.7 µs per request.
-- The same ASP.NET Core code costs much more on top of hyper than on Kestrel (~17 µs vs a few µs, endpoint
-  5.6 µs vs 0.6 µs), and sys time grows with it. This is the main gap and is not explained yet (not GC count,
-  not thread pool hops, not lock contention). Next step: profiling.
+- The largest kernel item for every server is `writev`/`send` of the response: on the same host the server's
+  syscall delivers the packet to `wrk` and wakes its thread (IPI, expensive in a VM). The slower the server, the more
+  often `wrk` threads sleep, so this cost grows with lower throughput (8.3 vs 4.1 µs). This is an artifact of
+  co-located client and server; it inflates differences between servers.
+- Managed code on top of hyper (pipeline + bridge, 9.8 µs) is not more expensive than Kestrel's managed code
+  including its transport (11.1 µs).
+- The gap is in the native layer: 6.7 µs next to .NET vs 4.2 µs in the pure-Rust server, spread over all hyper/tokio
+  functions (cache/TLB effects of sharing a thread with the CLR), plus `__tls_get_addr`: a `dlopen`ed Rust library
+  uses the general-dynamic TLS model, so tokio's thread-local accesses are slower than in an executable.
+- Thread-per-core helps pure hyper most. Its p99 problem persists with balanced assignment and CPU pinning;
+  the working hypothesis is the hybrid (P/E core) CPU under virtualization, where a pinned worker on a slow vCPU
+  cannot shed load without work stealing. Needs a homogeneous bare-metal Linux run.
+- GC is not the bottleneck: 13 vs 460 gen0 collections per run give the same CPU per request.
 - Memory: hyper-inline ~40 MB vs Kestrel ~53–61 MB; pure hyper ~6 MB.
 - Rust-side allocations per keep-alive request: 1 (copy of the response body).
 
