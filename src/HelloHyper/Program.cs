@@ -42,6 +42,11 @@ var app = builder.Build();
 if (useHyper && app.Configuration.GetValue("hyper-dispatch-middleware", defaultValue: true))
     app.UseHyperDispatch();
 
+// `--kestrel-adaptive=true` (with --kestrel-inline): the same adaptive protection for Kestrel's inline mode,
+// as a server-agnostic middleware after routing.
+if (!useHyper && app.Configuration.GetValue<bool>("kestrel-adaptive"))
+    app.UseAdaptiveInlineDispatch();
+
 if (app.Configuration.GetValue<bool>("stats"))
     app.MapStats();
 

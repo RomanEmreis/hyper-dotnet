@@ -115,15 +115,22 @@ internal sealed class AdaptiveDispatch
     /// </summary>
     public void Record(int pathSlot, Endpoint? endpoint, long elapsedTicks, TimeSpan notOurFault, long now, string method, string path)
     {
-        var held = elapsedTicks - ToTicks(notOurFault);
-        HeldHistogram.Add(held);
-
         var slot = pathSlot;
         if (endpoint is not null)
         {
             slot = EndpointSlot(endpoint);
             if (_link[pathSlot] != slot + 1) _link[pathSlot] = slot + 1;
         }
+        RecordSlot(slot, endpoint, elapsedTicks - ToTicks(notOurFault), now, method, path);
+    }
+
+    /// <summary>Records a sample for an endpoint directly (server-agnostic middleware, after routing).</summary>
+    public void RecordEndpoint(Endpoint endpoint, long elapsedTicks, TimeSpan notOurFault, long now, HttpRequest request) =>
+        RecordSlot(EndpointSlot(endpoint), endpoint, elapsedTicks - ToTicks(notOurFault), now, request.Method, request.Path.Value ?? "/");
+
+    private void RecordSlot(int slot, Endpoint? endpoint, long held, long now, string method, string path)
+    {
+        HeldHistogram.Add(held);
 
         var packed = _window[slot] + (1 << 16) + (held > _thresholdTicks ? 1 : 0);
         if (packed >> 16 < Window)

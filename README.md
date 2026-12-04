@@ -55,6 +55,7 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | option | effect |
 |---|---|
 | `--server=kestrel` | stock Kestrel instead of hyper (for comparison) |
+| `--server=kestrel --kestrel-adaptive=true` | sample app: adds `app.UseAdaptiveInlineDispatch()` (adaptive protection for Kestrel's inline mode) |
 | `--server=kestrel --kestrel-inline=true` | Kestrel with `UnsafePreferInlineScheduling` (application on socket I/O threads); combine with `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1`; `--kestrel-ioqueues=N` sets `IOQueueCount` |
 | `-p:PublishAot=true -r <rid>` | Native AOT publish; add `-p:HyperStaticLink=true` to link the Rust static library into the executable (`DirectPInvoke`, no `dlopen`); linux-x64 targets `x86-64-v3` (AVX2) by default |
 | `--hyper-dispatch=adaptive` | **default**: requests run inline on hyper threads; endpoints whose requests keep holding hyper threads move to the thread pool (exponential re-probing) |
@@ -89,7 +90,7 @@ bash bench/bench.sh --engine podman --no-build --background "/block/20/x{rand} 3
     --targets "kestrel hyper-adaptive hyper-adaptive+nomw"    # blocking requests with unique paths
 ```
 
-Targets: `kestrel`, `kestrel-inline` (Kestrel's inline scheduling + inline socket completions), `hyper` (thread pool dispatch), `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
+Targets: `kestrel`, `kestrel-inline` (Kestrel's inline scheduling + inline socket completions), `kestrel-inline-adaptive`, `hyper` (thread pool dispatch), `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
 the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+gqi-N`, `+ei-N`,
 `+ioev-N`, `+wks`, `+nodatas`, `+gen0-64m`, `+short`, `+nomw`, `+env-KEY=VALUE`.
@@ -239,8 +240,26 @@ Kestrel's own inline mode (`UnsafePreferInlineScheduling = true` + `DOTNET_SYSTE
 - hyper keeps a better p99 and ~1/3 less memory, and it is safe by default: with blocking endpoints Kestrel's inline
   mode collapses like `hyper-inline` would (I/O threads blocked), while adaptive dispatch keeps the fast endpoint at
   ~250–305k req/s (~6×).
-- The post-routing half of adaptive dispatch (`UseHyperDispatch`: move demoted endpoints to the thread pool) is
-  server-agnostic and could protect Kestrel's inline mode the same way; the pre-routing half needs the server.
+- The post-routing half of adaptive dispatch is server-agnostic: `UseAdaptiveInlineDispatch()` measures the
+  synchronous part of each endpoint on non-thread-pool threads and moves demoted endpoints to the thread pool.
+
+Inline vs inline, adaptive vs adaptive (two sessions, 3 rounds each, the second with reversed target order; the first
+round of the first targets is consistently slower, medians shown). B: plus `/block/20` x32:
+
+| target | A: req/s (s1 / s2) | A: CPU / request (s1 / s2) | A: p99 (s1 / s2) | memory | B: `/plaintext` |
+|---|---|---|---|---|---|
+| `kestrel` | — / 297k | — / 31.7 µs | — / 2.7 ms | 56 MB | |
+| `kestrel-inline` | 315k / 318k | 36.2 / 35.4 µs | 4.5 / 5.0 ms | 56–73 MB | 36k, p99 71 ms |
+| `kestrel-inline-adaptive` | 293k / 317k | 38.6 / 35.7 µs | 4.6 / 4.7 ms | 55–59 MB | **269k**, p99 16 ms |
+| `hyper-inline+percore+pin` | **324k / 319k** | **34.8 / 34.9 µs** | **3.1 / 4.2 ms** | **38 MB** | 38k, p99 62 ms |
+| `hyper-adaptive+percore+pin` | 308k / 302k | 36.8 / 37.3 µs | 3.4 / 4.5 ms | 38–39 MB | 262k, p99 17 ms |
+
+- Inline against inline, hyper with thread-per-core and pinning is on par with Kestrel's inline mode (+0–3% req/s,
+  ~1 µs less CPU per request, lower p99, ~1/3–1/2 less memory). The difference is within session-to-session noise.
+- Adaptive dispatch works the same way for Kestrel as a middleware (269k vs 36k req/s on the fast endpoint with
+  blocking requests next to it). Its steady-state cost is ~0–7% req/s for both servers.
+- So the safety mechanism is not hyper-specific; what remains specific to hyper is the lower memory footprint and
+  slightly better tails at the same throughput.
 
 On Windows (load generator on the same machine, loopback) 70–80% of server CPU per request is kernel time for every
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in
