@@ -61,6 +61,7 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | `HYPER_RUNTIME=per-core-reuseport` | thread-per-core with one `SO_REUSEPORT` listener per worker (Unix) |
 | `HYPER_PIN=1` | per-core modes: pin worker i to the i-th allowed CPU |
 | `HYPER_WORKERS=N`, `HYPER_BACKLOG=N` | number of hyper workers, listen backlog |
+| `HYPER_GLOBAL_QUEUE_INTERVAL`, `HYPER_EVENT_INTERVAL`, `HYPER_MAX_IO_EVENTS` | tokio scheduler knobs (defaults are fine, see results) |
 
 ## Benchmarks
 
@@ -78,8 +79,8 @@ bash bench/bench.sh --engine podman --no-build --rounds 2 --duration 8s --warmup
 
 Targets: `kestrel`, `hyper`, `hyper-inline`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
-the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+wks`, `+nodatas`, `+gen0-64m`,
-`+short`.
+the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+gqi-N`, `+ei-N`,
+`+ioev-N`, `+wks`, `+nodatas`, `+gen0-64m`, `+short`, `+env-KEY=VALUE`.
 
 Profiling (`bash bench/profile.sh hyper-inline 8`) samples the server with perf in a privileged container that shares
 its PID namespace; .NET JIT frames are resolved via `DOTNET_PerfMapEnabled=3` (W^X disabled for the run).
@@ -172,6 +173,17 @@ Current results, JIT vs Native AOT (same session, 3 rounds; .NET allocations per
   `RhpInterfaceDispatch1`, `GVMLookupForSlot` — dominate the managed profile), more for hyper. Targeting AVX2
   (`x86-64-v3`) instead of the default baseline ISA narrows the gap. Static linking removes `__tls_get_addr` and
   P/Invoke stubs (~2 µs and ~5% req/s vs the AOT build that loads the `.so`). AOT halves memory (hyper 21–23 MB).
+
+Thread pool dispatch (the safe default, `hyper` without inline):
+
+- tokio scheduler knobs (`global_queue_interval`, `event_interval`) change results by ±3–4% (noise); fewer tokio
+  workers is clearly worse (in this mode tokio threads carry most kernel work: reads and response writes).
+- Thread pool dispatch + per-core runtimes is worse (remote wake of a single-threaded runtime per response).
+- The .NET thread pool and tokio compete for the same CPUs: thread pool workers spinning for work take CPU from
+  tokio. `DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=20` keeps req/s (247k) with ~9% less CPU per request
+  (43.0 → 39.3 µs) and a better p99 (3.8 → 2.9 ms); `=1000` halves hyper's throughput while it slightly helps Kestrel.
+- Remaining gap vs Kestrel (~8% req/s, ~5 µs CPU): one extra cross-thread wake per request, because the response
+  must go back to hyper's connection task, while Kestrel's thread pool thread writes to the socket itself.
 
 On Windows (load generator on the same machine, loopback) 70–80% of server CPU per request is kernel time for every
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in

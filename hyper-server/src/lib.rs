@@ -193,10 +193,16 @@ enum RuntimeMode {
 ///   HYPER_WORKERS=N                (default: available parallelism)
 ///   HYPER_BACKLOG=N                (listen backlog, default: 1024)
 ///   HYPER_PIN=1                    (per-core modes: pin worker i to the i-th allowed CPU)
+///   HYPER_GLOBAL_QUEUE_INTERVAL=N  (tokio: ticks between checks of the shared/remote queue; default auto-tuned)
+///   HYPER_EVENT_INTERVAL=N         (tokio: ticks between I/O driver polls; default 61)
+///   HYPER_MAX_IO_EVENTS=N          (tokio: max I/O events per driver tick; default 1024)
 struct Config {
     mode: RuntimeMode,
     workers: Option<usize>,
     pin: bool,
+    global_queue_interval: Option<u32>,
+    event_interval: Option<u32>,
+    max_io_events: Option<usize>,
     backlog: u32,
 }
 
@@ -216,10 +222,14 @@ impl Config {
             mode,
             workers: var("HYPER_WORKERS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             pin: var("HYPER_PIN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            global_queue_interval: var("HYPER_GLOBAL_QUEUE_INTERVAL").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            event_interval: var("HYPER_EVENT_INTERVAL").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            max_io_events: var("HYPER_MAX_IO_EVENTS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             backlog: var("HYPER_BACKLOG").and_then(|v| v.parse().ok()).unwrap_or(1024),
         };
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "default".to_string());
         eprintln!(
-            "[hyper_server] runtime={} workers={} backlog={} pin={}",
+            "[hyper_server] runtime={} workers={} backlog={} pin={} global_queue_interval={} event_interval={} max_io_events={}",
             match mode {
                 RuntimeMode::Shared => "shared",
                 RuntimeMode::PerCore => "per-core",
@@ -227,8 +237,26 @@ impl Config {
             },
             config.workers.map_or_else(|| "auto".to_string(), |n| n.to_string()),
             config.backlog,
-            config.pin        );
+            config.pin,
+            opt(config.global_queue_interval.map(|n| n.to_string())),
+            opt(config.event_interval.map(|n| n.to_string())),
+            opt(config.max_io_events.map(|n| n.to_string())),
+        );
         config
+    }
+
+    /// Applies the scheduler knobs to any tokio runtime builder.
+    fn tune(&self, builder: &mut tokio::runtime::Builder) {
+        builder.enable_all();
+        if let Some(n) = self.global_queue_interval {
+            builder.global_queue_interval(n);
+        }
+        if let Some(n) = self.event_interval {
+            builder.event_interval(n);
+        }
+        if let Some(n) = self.max_io_events {
+            builder.max_io_events_per_tick(n);
+        }
     }
 
     fn worker_count(&self) -> usize {
@@ -313,7 +341,8 @@ fn start_shared(
     shutdown: watch::Receiver<Option<Duration>>,
 ) -> Result<(Backend, SocketAddr), i32> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all().thread_name("hyper-worker");
+    config.tune(&mut builder);
+    builder.thread_name("hyper-worker");
     if let Some(n) = config.workers {
         builder.worker_threads(n);
     }
@@ -342,10 +371,7 @@ fn start_per_core_reuseport(
     let mut local_addr = addr;
 
     for i in 0..workers {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
-            eprintln!("[hyper_server] failed to build runtime: {e}");
-            HS_ERR_RUNTIME
-        })?;
+        let runtime = new_current_thread_runtime(config)?;
         // The listener is registered with this runtime's reactor; the runtime then moves
         // to its own thread. After the first bind `local_addr` carries the concrete port.
         let listener = runtime.block_on(bind_listener(local_addr, config.backlog, true)).map_err(|e| {
@@ -388,7 +414,7 @@ fn start_per_core_balanced(
     let cores = config.pin.then(core_affinity::get_core_ids).flatten();
 
     for i in 0..count {
-        let runtime = new_current_thread_runtime()?;
+        let runtime = new_current_thread_runtime(config)?;
         handles.push(runtime.handle().clone());
         let mut stop = stop_rx.clone();
         let core = config.core_for(&cores, i);
@@ -402,7 +428,7 @@ fn start_per_core_balanced(
         })?);
     }
 
-    let acceptor = new_current_thread_runtime()?;
+    let acceptor = new_current_thread_runtime(config)?;
     let listener = acceptor.block_on(bind_listener(addr, config.backlog, false)).map_err(|e| {
         eprintln!("[hyper_server] failed to bind {addr}: {e}");
         HS_ERR_BIND
@@ -420,8 +446,10 @@ fn start_per_core_balanced(
     Ok((Backend::PerCore { threads }, local_addr))
 }
 
-fn new_current_thread_runtime() -> Result<Runtime, i32> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
+fn new_current_thread_runtime(config: &Config) -> Result<Runtime, i32> {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    config.tune(&mut builder);
+    builder.build().map_err(|e| {
         eprintln!("[hyper_server] failed to build runtime: {e}");
         HS_ERR_RUNTIME
     })

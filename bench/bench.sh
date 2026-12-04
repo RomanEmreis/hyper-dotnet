@@ -39,6 +39,8 @@ Usage: bench/bench.sh [options]
                              volga      (localhost/volga-bench:latest from
                                          https://github.com/RomanEmreis/volga-benchmark, calibration)
                              modifiers: +percore +reuseport +pin +workers-N +backlog-N   (hyper runtime)
+                                        +gqi-N +ei-N +ioev-N  (tokio scheduler: global_queue_interval, event_interval, max_io_events)
+                                        +env-KEY=VALUE        (any environment variable for the server)
                                         +wks +nodatas +gen0-64m          (.NET GC)
                                         +short  (answer from the first middleware, no endpoint)
                              e.g. "kestrel hyper-inline hyper-inline+percore+nodatas"
@@ -105,6 +107,10 @@ target_spec() {
             percore)    envs+=(-e HYPER_RUNTIME=per-core) ;;                 # balanced acceptor
             reuseport)  envs+=(-e HYPER_RUNTIME=per-core-reuseport) ;;       # SO_REUSEPORT per worker
             pin)        envs+=(-e HYPER_PIN=1) ;;                            # pin per-core workers to CPUs
+            gqi-*)      envs+=(-e "HYPER_GLOBAL_QUEUE_INTERVAL=${m#gqi-}") ;;   # tokio global_queue_interval
+            ei-*)       envs+=(-e "HYPER_EVENT_INTERVAL=${m#ei-}") ;;           # tokio event_interval
+            ioev-*)     envs+=(-e "HYPER_MAX_IO_EVENTS=${m#ioev-}") ;;          # tokio max_io_events_per_tick
+            env-*)      envs+=(-e "${m#env-}") ;;                            # any KEY=VALUE for the server
             workers-*)  envs+=(-e "HYPER_WORKERS=${m#workers-}") ;;
             backlog-*)  envs+=(-e "HYPER_BACKLOG=${m#backlog-}") ;;
             wks)        envs+=(-e DOTNET_gcServer=0) ;;
