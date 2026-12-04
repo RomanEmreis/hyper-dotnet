@@ -33,7 +33,9 @@ public static class Diagnostics
                 PeakWorkingSetBytes: p.PeakWorkingSet64,
                 Threads: p.Threads.Count,
                 ThreadPoolWorkItems: ThreadPool.CompletedWorkItemCount,
-                LockContentions: Monitor.LockContentionCount);
+                LockContentions: Monitor.LockContentionCount,
+                // Adaptive dispatch: hold time buckets <25,<50,<100,<250,<500,<1000,<2500,<5000,>=5000 us.
+                InlineHeldHistogramUs: HelloHyper.Hyper.HeldHistogram.Snapshot());
         });
     }
 

@@ -11,10 +11,12 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResol
 // `--hyper-inline=true` to run the pipeline directly on hyper threads.
 if (!string.Equals(builder.Configuration["server"], "kestrel", StringComparison.OrdinalIgnoreCase))
 {
-    var inline = builder.Configuration.GetValue<bool>("hyper-inline");
+    // `--hyper-dispatch=threadpool|inline|adaptive` (`--hyper-inline=true` is a shortcut for inline).
+    if (!Enum.TryParse<HyperDispatchMode>(builder.Configuration["hyper-dispatch"], ignoreCase: true, out var dispatch))
+        dispatch = builder.Configuration.GetValue<bool>("hyper-inline") ? HyperDispatchMode.Inline : HyperDispatchMode.ThreadPool;
     // `--hyper-diag=raw|context`: benchmark-only short circuits (see HyperDiagnosticMode).
     Enum.TryParse<HyperDiagnosticMode>(builder.Configuration["hyper-diag"], ignoreCase: true, out var diag);
-    builder.WebHost.UseHyper(o => (o.InlineDispatch, o.DiagnosticMode) = (inline, diag));
+    builder.WebHost.UseHyper(o => (o.DispatchMode, o.DiagnosticMode) = (dispatch, diag));
 }
 
 var app = builder.Build();
@@ -54,5 +56,12 @@ app.MapGet("/hello/{name}", (string name, HttpContext ctx) => Results.Ok(new Hel
 app.MapPost("/greet", (GreetRequest req) => Results.Ok(new GreetResponse($"Hi, {req.Name}!")));
 
 app.MapGet("/boom", string () => throw new InvalidOperationException("boom"));
+
+// Synchronously blocking endpoint, to exercise dispatch modes (do not do this in real code).
+app.MapGet("/block/{ms:int}", (int ms) =>
+{
+    Thread.Sleep(Math.Clamp(ms, 0, 1000));
+    return Results.Text("blocked");
+});
 
 app.Run();

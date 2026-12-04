@@ -24,7 +24,8 @@ public sealed record StatsSnapshot(
     long PeakWorkingSetBytes,
     int Threads,
     long ThreadPoolWorkItems,
-    long LockContentions);
+    long LockContentions,
+    long[] InlineHeldHistogramUs);
 
 /// <summary>Source-generated JSON metadata (required for Native AOT, also used with JIT).</summary>
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]

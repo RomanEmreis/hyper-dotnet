@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime;
 using System.Net;
 using Microsoft.Extensions.Options;
 using System.Runtime.InteropServices;
@@ -141,7 +143,8 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
 {
     private readonly IHttpApplication<TContext> _application;
     private readonly ILogger _logger;
-    private readonly bool _inline;
+    private readonly HyperDispatchMode _mode;
+    private readonly AdaptiveDispatch? _adaptive;
     private readonly HyperDiagnosticMode _diagnostic;
     private readonly ConcurrentQueue<HyperHttpContext<TContext>> _pool = new();
     private readonly Action<HyperHttpContext<TContext>> _return;
@@ -150,8 +153,10 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
 
     public RequestDispatcher(IHttpApplication<TContext> application, ILogger logger, HyperServerOptions options)
     {
-        (_application, _logger, _inline, _maxPooled) = (application, logger, options.InlineDispatch, options.MaxPooledContexts);
+        (_application, _logger, _mode, _maxPooled) = (application, logger, options.DispatchMode, options.MaxPooledContexts);
         _diagnostic = options.DiagnosticMode;
+        if (_mode == HyperDispatchMode.Adaptive)
+            _adaptive = new AdaptiveDispatch(options.AdaptiveInlineThreshold, options.AdaptiveDemotionPeriod, logger);
         _return = Return;
     }
 
@@ -175,18 +180,46 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
             return;
         }
 
-        if (_inline)
+        switch (_mode)
         {
-            // Run the pipeline right here on the hyper (tokio) thread: no thread hops.
-            // Sync endpoints respond before we even return to Rust. Code after the first
-            // real await continues on the .NET thread pool as usual.
-            // Caveat: blocking calls in endpoints would block a tokio worker.
-            _ = context.ProcessAsync();
+            case HyperDispatchMode.Inline:
+                // Run the pipeline right here on the hyper (tokio) thread: no thread hops.
+                // Sync endpoints respond before we even return to Rust. Code after the first
+                // real await continues on the .NET thread pool as usual.
+                // Caveat: blocking calls in endpoints would block a tokio worker.
+                _ = context.ProcessAsync();
+                break;
+
+            case HyperDispatchMode.Adaptive:
+                DispatchAdaptive(context, _adaptive!);
+                break;
+
+            default:
+                ThreadPool.UnsafeQueueUserWorkItem(context, preferLocal: false);
+                break;
         }
-        else
+    }
+
+    private static void DispatchAdaptive(HyperHttpContext<TContext> context, AdaptiveDispatch adaptive)
+    {
+        // Read the key before processing: the context may be reused as soon as it completes.
+        var (method, path) = (context.Method, context.Path);
+        var slot = AdaptiveDispatch.SlotOf(method, path);
+        var start = Stopwatch.GetTimestamp();
+
+        if (!adaptive.ShouldRunInline(slot, start))
         {
             ThreadPool.UnsafeQueueUserWorkItem(context, preferLocal: false);
+            return;
         }
+
+        var gcBefore = GC.CollectionCount(0);
+        var jitBefore = JitInfo.GetCompilationTime(currentThread: true);
+        _ = context.ProcessAsync();
+        var end = Stopwatch.GetTimestamp();
+        // A GC during the request stalls every thread: not the endpoint's fault, drop the sample.
+        if (GC.CollectionCount(0) != gcBefore) return;
+        adaptive.Record(slot, end - start, JitInfo.GetCompilationTime(currentThread: true) - jitBefore, end, method, path);
     }
 
     private HyperHttpContext<TContext> Rent()
@@ -225,18 +258,40 @@ internal sealed class RequestDispatcher<TContext> : RequestDispatcher where TCon
 
 public sealed class HyperServerOptions
 {
-    /// <summary>
-    /// Run the ASP.NET Core pipeline directly on the hyper worker thread instead of
-    /// queueing it to the .NET thread pool. Lower latency and CPU; do not enable if
-    /// endpoints block synchronously.
-    /// </summary>
-    public bool InlineDispatch { get; set; }
+    /// <summary>Where the ASP.NET Core pipeline runs (default: .NET thread pool).</summary>
+    public HyperDispatchMode DispatchMode { get; set; } = HyperDispatchMode.ThreadPool;
+
+    /// <summary>Shortcut for <see cref="HyperDispatchMode.Inline"/>.</summary>
+    public bool InlineDispatch
+    {
+        get => DispatchMode == HyperDispatchMode.Inline;
+        set => DispatchMode = value ? HyperDispatchMode.Inline : HyperDispatchMode.ThreadPool;
+    }
+
+    /// <summary>Adaptive mode: a request holding the hyper thread longer than this counts as a strike.</summary>
+    public TimeSpan AdaptiveInlineThreshold { get; set; } = TimeSpan.FromMilliseconds(0.5);
+
+    /// <summary>Adaptive mode: longest time a demoted (method, path) stays on the thread pool before being re-probed
+    /// (demotions back off exponentially from 1 s up to this value).</summary>
+    public TimeSpan AdaptiveDemotionPeriod { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Maximum number of idle request contexts kept for reuse.</summary>
     public int MaxPooledContexts { get; set; } = 1024;
 
     /// <summary>Benchmark-only short circuits that bypass parts of the request path.</summary>
     public HyperDiagnosticMode DiagnosticMode { get; set; }
+}
+
+public enum HyperDispatchMode
+{
+    /// <summary>Queue every request to the .NET thread pool (safe for blocking code).</summary>
+    ThreadPool,
+
+    /// <summary>Run every request on the hyper thread until its first real await (fastest; blocking code stalls hyper).</summary>
+    Inline,
+
+    /// <summary>Inline by default; (method, path) keys that hold the hyper thread too long move to the thread pool.</summary>
+    Adaptive,
 }
 
 public enum HyperDiagnosticMode

@@ -24,6 +24,8 @@ SERVER_CPUS=""
 WRK_CPUS=""
 REQUEST_PATH="/plaintext"
 NO_BUILD=false
+BG_PATH=""
+BG_CONNECTIONS=0
 
 usage() {
     cat <<'EOF'
@@ -53,6 +55,8 @@ Usage: bench/bench.sh [options]
   --server-cpus LIST         Explicit server CPU set, e.g. 0-11 (requires --wrk-cpus)
   --wrk-cpus LIST            Explicit wrk CPU set, e.g. 12-21
   --path PATH                HTTP path (default: /plaintext)
+  --background "PATH N"      Run a second wrk with N connections on PATH during each measured run
+                             (e.g. "/block/20 32": blocking requests next to the measured ones)
   --no-build                 Reuse already built images
 EOF
 }
@@ -72,6 +76,7 @@ while [ "$#" -gt 0 ]; do
         --server-cpus) SERVER_CPUS="$2"; shift 2 ;;
         --wrk-cpus) WRK_CPUS="$2"; shift 2 ;;
         --path) REQUEST_PATH="$2"; shift 2 ;;
+        --background) read -r BG_PATH BG_CONNECTIONS <<<"$2"; shift 2 ;;
         --no-build) NO_BUILD=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option '$1'." ;;
@@ -90,6 +95,7 @@ target_spec() {
         kestrel)      args=(--server=kestrel --stats=true) ;;
         hyper)        args=(--stats=true) ;;
         hyper-inline) args=(--hyper-inline=true --stats=true) ;;
+        hyper-adaptive) args=(--hyper-dispatch=adaptive --stats=true --Logging:LogLevel:HelloHyper=Information) ;;
         hyper-ctx)    args=(--hyper-diag=context); dotnet=false ;;   # /_stats is short-circuited too
         hyper-raw)    args=(--hyper-diag=raw); dotnet=false ;;
         pure-hyper)   entry=(--entrypoint /usr/local/bin/hyper-serve); args=(0.0.0.0:7878); dotnet=false ;;
@@ -227,8 +233,22 @@ for round in $(seq 1 "$ROUNDS"); do
 
         s0=""; [ "$dotnet" = true ] && s0=$(http_get "http://server:7878/_stats")
         c0=$(cgroup_cpu)
+        bg_id=""
+        if [ -n "$BG_PATH" ]; then
+            bg_id=$("$ENGINE" run --detach --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
+                --ulimit nofile=1048576:1048576 --pids-limit -1 "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" \
+                -d "$DURATION" --timeout 5s --latency "http://server:7878${BG_PATH}")
+        fi
         out=$(wrk_run "$DURATION")
         c1=$(cgroup_cpu)
+        bg_summary=""
+        if [ -n "$bg_id" ]; then
+            "$ENGINE" wait "$bg_id" >/dev/null 2>&1 || true
+            bg_out=$("$ENGINE" logs "$bg_id" 2>&1)
+            "$ENGINE" rm --force "$bg_id" >/dev/null 2>&1 || true
+            printf '%s\n' "$bg_out" > "$RESULTS/r${round}-${target}.background.txt"
+            bg_summary=$(awk -v p="$BG_PATH" '/^Requests\/sec:/ { r = $2 } $1 == "99%" { l = $2 } END { printf "background %s: %.0f req/s, p99 %s", p, r, l }' <<<"$bg_out")
+        fi
         s1=""; [ "$dotnet" = true ] && s1=$(http_get "http://server:7878/_stats")
         mem=$("$ENGINE" stats --no-stream --format '{{.MemUsage}}' "$SERVER" 2>/dev/null | awk '{ print $1 }')
 
@@ -262,6 +282,8 @@ for round in $(seq 1 "$ROUNDS"); do
         printf '  %s req/s, p50 %s us, p99 %s us, max %s us, alloc %s B/req, gen0 %s, GC pause %s ms (max %s), CPU %s us/req (user %s, sys %s), threadpool items/req %s, lock contentions/req %s, mem %s\n' \
             "$rps" "$p50" "$p99" "$max" "$alloc" "$gen0" "$pause" "$pmax" "$cpu" "$cpu_user" "$cpu_sys" "$tp" "$locks" "$mem"
         [ -z "$errors" ] || printf '  %s\n' "$errors"
+        [ -z "$bg_summary" ] || printf '  %s\n' "$bg_summary"
+        "$ENGINE" logs "$SERVER" > "$RESULTS/r${round}-${target}.server.log" 2>&1 || true
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$round" "$target" "$rps" "$p50" "$p99" "$max" "$alloc" "$gen0" "$pause" "$pmax" "$cpu" "$mem" "$cpu_user" "$cpu_sys" >> "$SUMMARY"
 
