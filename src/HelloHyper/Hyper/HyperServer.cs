@@ -4,6 +4,8 @@ using System.Runtime;
 using System.Net;
 using Microsoft.Extensions.Options;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -50,22 +52,31 @@ public sealed class HyperServer : IServer
             {
                 foreach (var address in requested)
                 {
-                    var (endPoint, displayHost) = ParseAddress(address);
+                    var (endPoint, displayHost, https) = ParseAddress(address);
                     var bytes = Encoding.UTF8.GetBytes(endPoint.ToString());
+                    var (certPem, keyPem) = https ? LoadCertificatePem(address) : ([], []);
 
                     nint server;
                     int rc;
                     fixed (byte* p = bytes)
+                    fixed (byte* cert = certPem)
+                    fixed (byte* key = keyPem)
                     {
-                        rc = Native.hs_start(p, (nuint)bytes.Length, Native.OnRequestPtr,
+                        var options = new HsOptions
+                        {
+                            TlsCertPem = new HsStr { Ptr = cert, Len = (nuint)certPem.Length },
+                            TlsKeyPem = new HsStr { Ptr = key, Len = (nuint)keyPem.Length },
+                        };
+                        rc = Native.hs_start_ex(p, (nuint)bytes.Length, &options, Native.OnRequestPtr,
                             GCHandle.ToIntPtr(_dispatcherHandle), &server);
                     }
                     if (rc != 0)
-                        throw new IOException($"hyper failed to bind '{address}' ({endPoint}), error code {rc}.");
+                        throw new IOException($"hyper failed to start '{address}' ({endPoint}), error code {rc}" +
+                            (rc == -6 ? " (invalid TLS certificate or key)." : "."));
 
                     _servers.Add(server);
                     var port = Native.hs_local_port(server);
-                    _addresses.Addresses.Add($"http://{displayHost}:{port}");
+                    _addresses.Addresses.Add($"{(https ? "https" : "http")}://{displayHost}:{port}");
                     _logger.LogInformation("hyper is listening on {EndPoint}", new IPEndPoint(endPoint.Address, port));
                 }
             }
@@ -97,17 +108,37 @@ public sealed class HyperServer : IServer
         }
     }
 
-    private static (IPEndPoint EndPoint, string DisplayHost) ParseAddress(string address)
+    /// <summary>Certificate chain and private key as PEM (for rustls) from the configured certificate.</summary>
+    private (byte[] Cert, byte[] Key) LoadCertificatePem(string address)
     {
-        const string http = "http://";
-        if (address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            throw new NotSupportedException($"HTTPS is not supported by HyperServer: {address}");
+        if (_options.CertificatePath is { } certPath)
+        {
+            var keyPath = _options.CertificateKeyPath
+                ?? throw new InvalidOperationException("HyperServerOptions.CertificateKeyPath is required with CertificatePath.");
+            return (File.ReadAllBytes(certPath), File.ReadAllBytes(keyPath));
+        }
+        if (_options.ServerCertificate is { } certificate)
+        {
+            AsymmetricAlgorithm key = (AsymmetricAlgorithm?)certificate.GetRSAPrivateKey()
+                ?? (AsymmetricAlgorithm?)certificate.GetECDsaPrivateKey()
+                ?? throw new InvalidOperationException("The server certificate has no RSA or ECDSA private key.");
+            using (key)
+                return (Encoding.ASCII.GetBytes(certificate.ExportCertificatePem()), Encoding.ASCII.GetBytes(key.ExportPkcs8PrivateKeyPem()));
+        }
+        throw new InvalidOperationException(
+            $"'{address}' needs a certificate: set HyperServerOptions.ServerCertificate or CertificatePath/CertificateKeyPath.");
+    }
 
-        var rest = address.StartsWith(http, StringComparison.OrdinalIgnoreCase) ? address[http.Length..] : address;
+    private static (IPEndPoint EndPoint, string DisplayHost, bool Https) ParseAddress(string address)
+    {
+        const string http = "http://", https = "https://";
+        var isHttps = address.StartsWith(https, StringComparison.OrdinalIgnoreCase);
+        var rest = isHttps ? address[https.Length..]
+            : address.StartsWith(http, StringComparison.OrdinalIgnoreCase) ? address[http.Length..] : address;
         rest = rest.TrimEnd('/');
 
         string host;
-        var port = 80;
+        var port = isHttps ? 443 : 80;
         if (rest.StartsWith('['))
         {
             var end = rest.IndexOf(']');
@@ -129,7 +160,7 @@ public sealed class HyperServer : IServer
             _ => IPAddress.Any, // like Kestrel: unknown host names bind to all interfaces
         };
         var display = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"[{host}]" : host;
-        return (new IPEndPoint(ip, port), display);
+        return (new IPEndPoint(ip, port), display, isHttps);
     }
 
     private sealed class AddressesFeature : IServerAddressesFeature
@@ -277,6 +308,15 @@ public sealed class HyperServerOptions
     /// <summary>Adaptive mode: longest time a demoted (method, path) stays on the thread pool before being re-probed
     /// (demotions back off exponentially from 1 s up to this value).</summary>
     public TimeSpan AdaptiveDemotionPeriod { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Certificate for <c>https://</c> addresses (TLS by rustls; the private key must be exportable).</summary>
+    public X509Certificate2? ServerCertificate { get; set; }
+
+    /// <summary>Alternative to <see cref="ServerCertificate"/>: PEM certificate chain file (leaf first).</summary>
+    public string? CertificatePath { get; set; }
+
+    /// <summary>PEM private key file for <see cref="CertificatePath"/>.</summary>
+    public string? CertificateKeyPath { get; set; }
 
     /// <summary>Maximum number of idle request contexts kept for reuse.</summary>
     public int MaxPooledContexts { get; set; } = 1024;

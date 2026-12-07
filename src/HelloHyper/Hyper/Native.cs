@@ -39,6 +39,15 @@ internal unsafe ref struct HsRequest
     public ulong ConnectionId;
     public HsSocketAddr RemoteAddr;
     public HsSocketAddr LocalAddr;
+    public HsStr Scheme;
+}
+
+/// <summary>Optional settings for <c>hs_start_ex</c>; empty strings mean "not set".</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe ref struct HsOptions
+{
+    public HsStr TlsCertPem;
+    public HsStr TlsKeyPem;
 }
 
 /// <summary>Binary socket address (plain data, safe to copy and keep).</summary>
@@ -78,6 +87,14 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)]
     public static partial int hs_start(
         byte* addr, nuint addrLen,
+        delegate* unmanaged[Cdecl]<nint, HsRequest*, nint, void> callback,
+        nint userData,
+        nint* outServer);
+
+    [LibraryImport(Lib)]
+    public static partial int hs_start_ex(
+        byte* addr, nuint addrLen,
+        HsOptions* options,
         delegate* unmanaged[Cdecl]<nint, HsRequest*, nint, void> callback,
         nint userData,
         nint* outServer);

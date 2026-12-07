@@ -81,6 +81,7 @@ internal sealed class HyperHttpContext<TContext> :
 
         Method = KnownStrings.Method(req.Method.Span);
         Protocol = KnownStrings.Protocol(req.Protocol.Span);
+        Scheme = req.Scheme.Span.Length == 5 ? "https" : "http";
 
         _rawPath = Encoding.Latin1.GetString(req.Path.Span);
         Path = _rawPath.Contains('%') ? PathString.FromUriComponent(_rawPath).Value ?? "/" : _rawPath;

@@ -40,7 +40,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body, Incoming},
     header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST, SERVER, TRANSFER_ENCODING},
-    server::conn::http1,
+    server::conn::{http1, http2},
     service::service_fn,
     HeaderMap, Request, Response, StatusCode, Version,
 };
@@ -65,6 +65,10 @@ pub const HS_ERR_BAD_ADDRESS: i32 = -2;
 pub const HS_ERR_BIND: i32 = -3;
 pub const HS_ERR_RUNTIME: i32 = -4;
 pub const HS_ERR_PANIC: i32 = -5;
+pub const HS_ERR_TLS: i32 = -6;
+
+/// Upper bound for a TLS handshake (slow or stalled clients must not hold a connection slot forever).
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Request headers passed to .NET without touching the heap (typical requests have < 32).
 const INLINE_HEADERS: usize = 32;
@@ -140,6 +144,17 @@ pub struct HsRequest {
     pub connection_id: u64,
     pub remote_addr: HsSocketAddr,
     pub local_addr: HsSocketAddr,
+    /// "http" or "https".
+    pub scheme: HsStr,
+}
+
+/// Optional server settings for `hs_start_ex`. Empty strings mean "not set".
+#[repr(C)]
+pub struct HsOptions {
+    /// Certificate chain (PEM, leaf first). Together with `tls_key_pem` enables TLS (rustls).
+    pub tls_cert_pem: HsStr,
+    /// Private key (PEM: PKCS#8, PKCS#1 or SEC1).
+    pub tls_key_pem: HsStr,
 }
 
 /// Opaque handle passed to .NET (`Arc::into_raw`); `hs_respond` consumes it.
@@ -200,10 +215,12 @@ enum RuntimeMode {
 ///   HYPER_GLOBAL_QUEUE_INTERVAL=N  (tokio: ticks between checks of the shared/remote queue; default auto-tuned)
 ///   HYPER_EVENT_INTERVAL=N         (tokio: ticks between I/O driver polls; default 61)
 ///   HYPER_MAX_IO_EVENTS=N          (tokio: max I/O events per driver tick; default 1024)
-///   HYPER_PROTOCOLS=http1|http2|auto (http2 = cleartext h2c with prior knowledge; auto detects the
-///                                    HTTP/2 preface per connection; default http1)
+///   HYPER_PROTOCOLS=http1|http2|auto (cleartext: http2 = h2c with prior knowledge, auto detects the
+///                                    HTTP/2 preface per connection; TLS: offered via ALPN;
+///                                    default http1 for cleartext, auto (h2 + http/1.1) with TLS)
 ///   HYPER_H2_MAX_STREAMS=N         (HTTP/2 max concurrent streams per connection; default 100, like Kestrel)
 struct Config {
+    tls: Option<Arc<rustls::ServerConfig>>,
     mode: RuntimeMode,
     protocols: Protocols,
     h2_max_streams: u32,
@@ -216,11 +233,14 @@ struct Config {
 }
 
 impl Config {
-    fn from_env() -> Self {
+    fn from_env(tls: Option<Arc<rustls::ServerConfig>>) -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let protocols = match var("HYPER_PROTOCOLS").map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("http2" | "h2" | "h2c") => Protocols::Http2,
             Some("auto" | "http1,http2" | "http1andhttp2") => Protocols::Auto,
+            Some("http1" | "h1") => Protocols::Http1,
+            // Like Kestrel: with TLS both protocols are offered (ALPN), cleartext is HTTP/1.1 only.
+            _ if tls.is_some() => Protocols::Auto,
             _ => Protocols::Http1,
         };
         // HTTP/2 keeps a connection and all its streams on one thread with thread-per-core; on the
@@ -241,7 +261,17 @@ impl Config {
             eprintln!("[hyper_server] per-core-reuseport needs SO_REUSEPORT (Unix); using per-core");
             mode = RuntimeMode::PerCore;
         }
+        let tls = tls.map(|mut tls| {
+            let config = Arc::make_mut(&mut tls);
+            config.alpn_protocols = match protocols {
+                Protocols::Http1 => vec![b"http/1.1".to_vec()],
+                Protocols::Http2 => vec![b"h2".to_vec()],
+                Protocols::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            };
+            tls
+        });
         let config = Self {
+            tls,
             mode,
             protocols,
             h2_max_streams: var("HYPER_H2_MAX_STREAMS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(100),
@@ -254,7 +284,8 @@ impl Config {
         };
         let opt = |v: Option<String>| v.unwrap_or_else(|| "default".to_string());
         eprintln!(
-            "[hyper_server] runtime={} workers={} backlog={} pin={} global_queue_interval={} event_interval={} max_io_events={} protocols={:?} h2_max_streams={}",
+            "[hyper_server] tls={} runtime={} workers={} backlog={} pin={} global_queue_interval={} event_interval={} max_io_events={} protocols={:?} h2_max_streams={}",
+            config.tls.is_some(),
             match mode {
                 RuntimeMode::Shared => "shared",
                 RuntimeMode::PerCore => "per-core",
@@ -328,6 +359,19 @@ pub unsafe extern "C" fn hs_start(
     user_data: *mut c_void,
     out_server: *mut *mut HsServer,
 ) -> i32 {
+    hs_start_ex(addr, addr_len, std::ptr::null(), callback, user_data, out_server)
+}
+
+/// Like `hs_start`, with optional settings (`options` may be null).
+#[no_mangle]
+pub unsafe extern "C" fn hs_start_ex(
+    addr: *const u8,
+    addr_len: usize,
+    options: *const HsOptions,
+    callback: Option<HsRequestCallback>,
+    user_data: *mut c_void,
+    out_server: *mut *mut HsServer,
+) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(callback) = callback else { return HS_ERR_INVALID_ARG };
         if out_server.is_null() {
@@ -340,7 +384,19 @@ pub unsafe extern "C" fn hs_start(
         };
         let Ok(addr) = addr else { return HS_ERR_BAD_ADDRESS };
 
-        let config = Config::from_env();
+        let tls = match options.as_ref() {
+            Some(o) if o.tls_cert_pem.len > 0 || o.tls_key_pem.len > 0 => {
+                match tls_config(o.tls_cert_pem.as_bytes(), o.tls_key_pem.as_bytes()) {
+                    Ok(c) => Some(Arc::new(c)),
+                    Err(e) => {
+                        eprintln!("[hyper_server] invalid TLS certificate/key: {e}");
+                        return HS_ERR_TLS;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let config = Config::from_env(tls);
         let handler = Handler { callback, user_data };
         let (tx, rx) = watch::channel(None);
         let started = match config.mode {
@@ -627,6 +683,7 @@ pub unsafe extern "C" fn hs_stop(server: *mut HsServer, graceful_timeout_ms: u32
 /// Per-connection state shared by all requests of the connection.
 struct ConnCtx {
     handler: Handler,
+    tls: bool,
     id: u64,
     remote: HsSocketAddr,
     local: HsSocketAddr,
@@ -673,6 +730,21 @@ impl ConnCtx {
     }
 }
 
+/// rustls server configuration (aws-lc-rs provider, TLS 1.2 + 1.3) from PEM certificate chain and key.
+fn tls_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err("no certificate in PEM".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(config)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Protocols {
     Http1,
@@ -686,6 +758,9 @@ struct ConnBuilder {
     protocols: Protocols,
     http1: http1::Builder,
     auto: auto::Builder<TokioExecutor>,
+    /// TLS: the protocol is chosen by ALPN, so plain http1/http2 builders are used.
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    http2: http2::Builder<TokioExecutor>,
 }
 
 impl ConnBuilder {
@@ -701,11 +776,37 @@ impl ConnBuilder {
         if config.protocols == Protocols::Http2 {
             auto = auto.http2_only();
         }
-        Self { protocols: config.protocols, http1: http1_builder(), auto }
+        let mut http2 = http2::Builder::new(TokioExecutor::new());
+        http2.timer(TokioTimer::new()).max_concurrent_streams(config.h2_max_streams);
+        Self {
+            protocols: config.protocols,
+            http1: http1_builder(),
+            auto,
+            tls: config.tls.clone().map(tokio_rustls::TlsAcceptor::from),
+            http2,
+        }
+    }
+
+    fn is_tls(&self) -> bool {
+        self.tls.is_some()
     }
 
     async fn serve(&self, stream: tokio::net::TcpStream, ctx: Arc<ConnCtx>, watcher: Watcher) {
         let svc = service_fn(move |req| handle(req, ctx.clone()));
+        if let Some(acceptor) = &self.tls {
+            // The handshake runs on the connection's worker, not on the acceptor.
+            let Ok(Ok(tls)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
+                return;
+            };
+            let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+            let io = TokioIo::new(tls);
+            if h2 {
+                let _ = watcher.watch(self.http2.serve_connection(io, svc)).await;
+            } else {
+                let _ = watcher.watch(self.http1.serve_connection(io, svc)).await;
+            }
+            return;
+        }
         let io = TokioIo::new(stream);
         if self.protocols == Protocols::Http1 {
             let _ = watcher.watch(self.http1.serve_connection(io, svc)).await;
@@ -732,9 +833,10 @@ fn http1_builder() -> http1::Builder {
     builder
 }
 
-fn new_conn_ctx(handler: Handler, remote: SocketAddr, local: HsSocketAddr) -> Arc<ConnCtx> {
+fn new_conn_ctx(handler: Handler, tls: bool, remote: SocketAddr, local: HsSocketAddr) -> Arc<ConnCtx> {
     Arc::new(ConnCtx {
         handler,
+        tls,
         id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
         remote: remote.into(),
         local,
@@ -788,7 +890,7 @@ async fn accept_loop_balanced(
                 let loads = workers.loads.clone();
                 let watcher = graceful.watcher();
                 let builder = builder.clone();
-                let ctx = new_conn_ctx(handler, remote, local);
+                let ctx = new_conn_ctx(handler, builder.is_tls(), remote, local);
 
                 workers.handles[i].spawn(async move {
                     if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
@@ -832,7 +934,7 @@ async fn accept_loop(
                 };
                 let _ = stream.set_nodelay(true);
 
-                let ctx = new_conn_ctx(handler, remote, local);
+                let ctx = new_conn_ctx(handler, builder.is_tls(), remote, local);
                 let watcher = graceful.watcher();
                 let builder = builder.clone();
                 tokio::spawn(async move { builder.serve(stream, ctx, watcher).await });
@@ -891,6 +993,7 @@ async fn handle(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Result<Response<Fu
             connection_id: ctx.id,
             remote_addr: ctx.remote,
             local_addr: ctx.local,
+            scheme: HsStr::new(if ctx.tls { b"https" } else { b"http" }),
         };
 
         let responder = Arc::into_raw(slot.clone()) as *mut HsResponder;

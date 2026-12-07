@@ -27,6 +27,8 @@ NO_BUILD=false
 BG_PATH=""
 BG_CONNECTIONS=0
 PROTOCOL="h1"
+TLS=false
+TLS_CIPHERSUITES="TLS_AES_128_GCM_SHA256"
 STREAMS=16
 RATE=""
 
@@ -64,6 +66,9 @@ Usage: bench/bench.sh [options]
                              "{rand}" in PATH becomes a random number per request: "/block/20/x{rand} 32")
   --protocol h1|h2           h1: wrk (closed loop) / wrk2 (--rate); h2: cleartext HTTP/2 with prior knowledge
                              via h2load (servers: HYPER_PROTOCOLS=http2, Kestrel EndpointDefaults Protocols=Http2)
+  --tls                      HTTPS (self-signed ECDSA P-256 certificate from the image, /certs); the servers offer
+                             h2 and http/1.1 via ALPN (their defaults), the protocol follows --protocol
+  --tls-cipher NAME          TLS 1.3 cipher suite offered by the load generators (default: TLS_AES_128_GCM_SHA256)
   --streams N                h2: concurrent streams per connection (h2load -m; default: 16)
   --rate N                   Constant total request rate instead of a closed loop (h1: wrk2 -R, h2: h2load --rps)
   --no-build                 Reuse already built images
@@ -88,6 +93,8 @@ while [ "$#" -gt 0 ]; do
         --background) read -r BG_PATH BG_CONNECTIONS <<<"$2"; shift 2 ;;
         --protocol) PROTOCOL="$2"; shift 2 ;;
         --streams) STREAMS="$2"; shift 2 ;;
+        --tls) TLS=true; shift ;;
+        --tls-cipher) TLS_CIPHERSUITES="$2"; shift 2 ;;
         --rate) RATE="$2"; shift 2 ;;
         --no-build) NO_BUILD=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -95,6 +102,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case "$PROTOCOL" in h1|h2) ;; *) die "--protocol must be h1 or h2." ;; esac
+BASE_URL="http://server:7878"; [ "$TLS" = true ] && BASE_URL="https://server:7878"
+LOAD_ENV=(); [ "$TLS" = true ] && LOAD_ENV=(-e OPENSSL_CONF=/scripts/openssl-client.cnf -e "TLS_CIPHERSUITES=$TLS_CIPHERSUITES")
 
 command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not available on PATH."
 AOT_ARGS=(--urls=http://0.0.0.0:7878 --Logging:LogLevel:Default=Warning)
@@ -145,8 +154,15 @@ target_spec() {
             *) return 1 ;;
         esac
     done
-    # Cleartext HTTP/2 only (Kestrel cannot detect the HTTP/2 preface without TLS).
-    [ "$PROTOCOL" = h2 ] && envs+=(-e HYPER_PROTOCOLS=http2 -e Kestrel__EndpointDefaults__Protocols=Http2)
+    if [ "$TLS" = true ]; then
+        # Same certificate for all servers; protocols negotiated via ALPN (server defaults).
+        envs+=(-e Kestrel__Certificates__Default__Path=/certs/cert.pem -e Kestrel__Certificates__Default__KeyPath=/certs/key.pem
+               -e HYPER_TLS_CERT=/certs/cert.pem -e HYPER_TLS_KEY=/certs/key.pem)
+        [ "$base" = pure-hyper ] || args+=(--urls=https://0.0.0.0:7878)
+    elif [ "$PROTOCOL" = h2 ]; then
+        # Cleartext HTTP/2 only (Kestrel cannot detect the HTTP/2 preface without TLS).
+        envs+=(-e HYPER_PROTOCOLS=http2 -e Kestrel__EndpointDefaults__Protocols=Http2)
+    fi
     return 0
 }
 
@@ -202,7 +218,7 @@ fi
 
 printf '%s CPUs: %s | server CPUs: %s | load CPUs: %s (%s threads, %s connections%s) | %s%s\n' \
     "$ENGINE" "$ENGINE_CPUS" "$SERVER_CPUS" "$WRK_CPUS" "$THREADS" "$CONNECTIONS" \
-    "$([ "$PROTOCOL" = h2 ] && printf ' x %s streams' "$STREAMS")" "$PROTOCOL" "${RATE:+, constant rate $RATE req/s}"
+    "$([ "$PROTOCOL" = h2 ] && printf ' x %s streams' "$STREAMS")" "$PROTOCOL$([ "$TLS" = true ] && printf ' over TLS (%s)' "$TLS_CIPHERSUITES")" "${RATE:+, constant rate $RATE req/s}"
 
 "$ENGINE" network create "$NETWORK" >/dev/null
 
@@ -211,7 +227,7 @@ load_cmd() { # threads connections duration [measure] -> load generator command 
     if [ "$PROTOCOL" = h2 ]; then
         local rps=(); [ -n "$RATE" ] && rps=(--rps="$(awk -v r="$RATE" -v c="$c" 'BEGIN { printf "%.3f", r / c }')")
         printf '%s\n' --entrypoint /scripts/h2load.sh "$WRK_IMAGE" ${measure:+--percentiles} \
-            -t "$t" -c "$c" -m "$STREAMS" -D "$d" "${rps[@]}"
+            -t "$t" -c "$c" -m "$STREAMS" -D "$d" "${rps[@]}" $([ "$TLS" = true ] && printf -- '--tls13-ciphers=%s' "$TLS_CIPHERSUITES")
     elif [ -n "$RATE" ]; then
         printf '%s\n' --entrypoint wrk2 "$WRK_IMAGE" -t "$t" -c "$c" -d "$d" -R "$RATE" --timeout 2s --latency
     else
@@ -221,9 +237,9 @@ load_cmd() { # threads connections duration [measure] -> load generator command 
 
 load_run() { # duration [measure] -> load generator output
     local cmd; mapfile -t cmd < <(load_cmd "$THREADS" "$CONNECTIONS" "$1" "${2:-}")
-    "$ENGINE" run --rm --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
+    "$ENGINE" run --rm --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" "${LOAD_ENV[@]}" \
         --ulimit nofile=1048576:1048576 --pids-limit -1 \
-        "${cmd[@]}" "http://server:7878${REQUEST_PATH}"
+        "${cmd[@]}" "$BASE_URL${REQUEST_PATH}"
 }
 
 http_get() { # url -> body (inside the private network; HTTP/2 via nghttp)
@@ -231,7 +247,7 @@ http_get() { # url -> body (inside the private network; HTTP/2 via nghttp)
         "$ENGINE" run --rm --network "$NETWORK" --entrypoint nghttp "$WRK_IMAGE" -t 2 "$1"
     else
         "$ENGINE" run --rm --network "$NETWORK" --entrypoint /bin/busybox "$WRK_IMAGE" \
-            wget -q -T 2 -O - "$1"
+            wget -q -T 2 --no-check-certificate -O - "$1"
     fi
 }
 
@@ -263,7 +279,7 @@ for round in $(seq 1 "$ROUNDS"); do
 
         ready=false
         for _ in $(seq 1 60); do
-            if http_get "http://server:7878${REQUEST_PATH}" >/dev/null 2>&1; then ready=true; break; fi
+            if http_get "$BASE_URL${REQUEST_PATH}" >/dev/null 2>&1; then ready=true; break; fi
             sleep 0.5
         done
         [ "$ready" = true ] || { "$ENGINE" logs "$SERVER"; die "$target did not start."; }
@@ -271,22 +287,22 @@ for round in $(seq 1 "$ROUNDS"); do
         printf '\n[round %s] %s: warmup %s, measure %s\n' "$round" "$target" "$WARMUP_DURATION" "$DURATION"
         load_run "$WARMUP_DURATION" >/dev/null
 
-        s0=""; [ "$dotnet" = true ] && s0=$(http_get "http://server:7878/_stats")
+        s0=""; [ "$dotnet" = true ] && s0=$(http_get "$BASE_URL/_stats")
         c0=$(cgroup_cpu)
         bg_id=""
         if [ -n "$BG_PATH" ]; then
-            bg_script=(); bg_url="http://server:7878${BG_PATH}"
+            bg_script=(); bg_url="$BASE_URL${BG_PATH}"
             if [ "$PROTOCOL" = h2 ]; then
                 [[ "$BG_PATH" == *"{rand}"* ]] && die "{rand} background paths need --protocol h1."
                 mapfile -t bg_cmd < <(RATE="" STREAMS=1 load_cmd 2 "$BG_CONNECTIONS" "$DURATION" measure)
             else
                 if [[ "$BG_PATH" == *"{rand}"* ]]; then
-                    bg_script=(-e "WRK_PATH_TEMPLATE=$BG_PATH"); bg_url="http://server:7878/"
+                    bg_script=(-e "WRK_PATH_TEMPLATE=$BG_PATH"); bg_url="$BASE_URL/"
                 fi
                 bg_cmd=("${bg_script[@]}" "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" -d "$DURATION" --timeout 5s --latency)
                 [ ${#bg_script[@]} -gt 0 ] && bg_cmd+=(-s /scripts/path-template.lua)
             fi
-            bg_id=$("$ENGINE" run --detach --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
+            bg_id=$("$ENGINE" run --detach --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" "${LOAD_ENV[@]}" \
                 --ulimit nofile=1048576:1048576 --pids-limit -1 "${bg_cmd[@]}" "$bg_url")
         fi
         out=$(load_run "$DURATION" measure)
@@ -299,7 +315,7 @@ for round in $(seq 1 "$ROUNDS"); do
             printf '%s\n' "$bg_out" > "$RESULTS/r${round}-${target}.background.txt"
             bg_summary=$(awk -v p="$BG_PATH" '/^Requests\/sec:/ { r = $2 } $1 == "99%" || $1 == "99.000%" { l = $2 } END { printf "background %s: %.0f req/s, p99 %s", p, r, l }' <<<"$bg_out")
         fi
-        s1=""; [ "$dotnet" = true ] && s1=$(http_get "http://server:7878/_stats")
+        s1=""; [ "$dotnet" = true ] && s1=$(http_get "$BASE_URL/_stats")
         mem=$("$ENGINE" stats --no-stream --format '{{.MemUsage}}' "$SERVER" 2>/dev/null | awk '{ print $1 }')
 
         printf '%s\n' "$out" > "$RESULTS/r${round}-${target}.load.txt"

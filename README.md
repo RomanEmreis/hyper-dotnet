@@ -4,7 +4,7 @@ ASP.NET Core Minimal API running on [hyper](https://hyper.rs) (Rust) instead of 
 implementation and a small C ABI.
 
 ```
-hyper-server/                 Rust cdylib: hyper 1.x + tokio, C ABI (hs_start / hs_respond / hs_stop)
+hyper-server/                 Rust cdylib: hyper 1.x + tokio + rustls, C ABI (hs_start[_ex] / hs_respond / hs_stop)
   examples/serve.rs           pure-Rust server on the same FFI layer (baseline, no .NET)
   examples/load.rs            dependency-free keep-alive load generator (latency percentiles, idle mode)
   examples/alloc_bench.rs     counts Rust-side heap allocations per request
@@ -43,6 +43,17 @@ podman run --rm -p 7878:7878 localhost/hyper-dotnet:latest --server=kestrel   # 
 podman run --rm -p 7878:7878 --entrypoint /app-aot/HelloHyper localhost/hyper-dotnet:latest --urls=http://0.0.0.0:7878
 ```
 
+HTTPS (rustls with aws-lc-rs; ALPN offers `h2` and `http/1.1`): an `https://` URL plus a certificate, either
+`HyperServerOptions.ServerCertificate` (`X509Certificate2` with an exportable RSA/ECDSA key) or PEM files
+(`CertificatePath` / `CertificateKeyPath`). The sample app takes Kestrel's settings
+`Kestrel:Certificates:Default:Path` / `KeyPath` for both servers; the container image has a self-signed certificate:
+
+```sh
+podman run --rm -p 7878:7878 -e Kestrel__Certificates__Default__Path=/certs/cert.pem \
+    -e Kestrel__Certificates__Default__KeyPath=/certs/key.pem localhost/hyper-dotnet:latest --urls=https://0.0.0.0:7878
+curl -k https://localhost:7878/plaintext
+```
+
 Using it in an app: `builder.WebHost.UseHyper()` replaces Kestrel; `app.UseHyperDispatch()` (after routing, i.e. any
 user middleware with `WebApplication`) lets adaptive dispatch move requests of demoted endpoints to the thread pool
 right after routing, which also covers paths never seen before (e.g. unique slugs).
@@ -66,12 +77,12 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | `--hyper-diag=raw` | benchmark only: the .NET callback answers statically (FFI + Rust glue cost) |
 | `--hyper-diag=context` | benchmark only: pooled context + response, no ASP.NET Core pipeline |
 | `--short-circuit=true` | benchmark only: `/plaintext` is answered by the first middleware (no endpoint) |
-| `HYPER_RUNTIME=auto` | default: `per-core` when HTTP/2 is enabled (`HYPER_PROTOCOLS=http2\|auto`), `shared` for HTTP/1 only |
+| `HYPER_RUNTIME=auto` | default: `per-core` when HTTP/2 is enabled (`HYPER_PROTOCOLS=http2\|auto`, so also for TLS by default), `shared` for HTTP/1 only |
 | `HYPER_RUNTIME=shared` | one multi-threaded work-stealing tokio runtime |
 | `HYPER_RUNTIME=per-core` | thread-per-core: an acceptor hands each connection to the single-threaded tokio runtime with the fewest connections (all platforms) |
 | `HYPER_RUNTIME=per-core-reuseport` | thread-per-core with one `SO_REUSEPORT` listener per worker (Unix) |
 | `HYPER_PIN=1` | per-core modes: pin worker i to the i-th allowed CPU |
-| `HYPER_PROTOCOLS=http1\|http2\|auto` | `http1` (default); `http2`: cleartext HTTP/2 with prior knowledge (h2c); `auto`: detect the HTTP/2 preface per connection (~5% slower on HTTP/1) |
+| `HYPER_PROTOCOLS=http1\|http2\|auto` | cleartext: `http1` (default); `http2`: HTTP/2 with prior knowledge (h2c); `auto`: detect the HTTP/2 preface per connection (~5% slower on HTTP/1). TLS: the protocols offered via ALPN (default `auto` = `h2` + `http/1.1`) |
 | `HYPER_H2_MAX_STREAMS=N` | HTTP/2 max concurrent streams per connection (default 100, like Kestrel) |
 | `HYPER_WORKERS=N`, `HYPER_BACKLOG=N` | number of hyper workers (default: one per CPU), listen backlog (default 1024; Kestrel: 512; capped by `net.core.somaxconn`) |
 | `HYPER_GLOBAL_QUEUE_INTERVAL`, `HYPER_EVENT_INTERVAL`, `HYPER_MAX_IO_EVENTS` | tokio scheduler knobs (defaults are fine, see results) |
@@ -96,13 +107,18 @@ bash bench/bench.sh --engine podman --no-build --protocol h2 --connections 64 --
     --targets "kestrel hyper-adaptive+percore+pin"            # HTTP/2 (h2c) with h2load
 bash bench/bench.sh --engine podman --no-build --protocol h2 --connections 64 --streams 16 --rate 150000 \
     --targets "kestrel hyper-adaptive+percore+pin"            # constant rate: compare CPU and latency at equal load
+bash bench/bench.sh --engine podman --no-build --tls --protocol h2 --connections 64 --streams 16 \
+    --targets "kestrel hyper-adaptive"                         # HTTPS (ALPN h2); without --protocol h2: HTTP/1.1
 ```
 
 Load generators (`bench/wrk.Dockerfile`): `wrk` (HTTP/1.1, closed loop), `wrk2` (HTTP/1.1 with `--rate`: constant
 rate, latency corrected for coordinated omission; built against LuaJIT 2.1, the bundled 2.0 crashes on musl) and
 nghttp2's `h2load` (`--protocol h2`; prior-knowledge h2c, `--rate` maps to `--rps` per connection). With
 `--protocol h2` the servers are started with `HYPER_PROTOCOLS=http2` / `Kestrel__EndpointDefaults__Protocols=Http2`
-(Kestrel cannot detect HTTP/2 without TLS, so the endpoint is HTTP/2-only).
+(Kestrel cannot detect HTTP/2 without TLS, so the endpoint is HTTP/2-only). With `--tls` all servers use the
+image's self-signed ECDSA P-256 certificate (`/certs`) and their default protocols (ALPN); the load generators offer a
+single TLS 1.3 cipher suite (`--tls-cipher`, default `TLS_AES_128_GCM_SHA256`), otherwise servers pick different ones
+(Kestrel/OpenSSL: AES-256-GCM, rustls: AES-128-GCM).
 
 Targets: `kestrel`, `kestrel-inline` (Kestrel's inline scheduling + inline socket completions), `kestrel-inline-adaptive`, `hyper` (thread pool dispatch), `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
@@ -331,6 +347,34 @@ session, 2 rounds:
 
 Pinning is optional (and off by default: it assumes the process owns its CPUs); thread-per-core alone gives most of it.
 
+### HTTPS (TLS 1.3, AES-128-GCM)
+
+`--tls`: same certificate and cipher for everyone; Kestrel uses `SslStream` (OpenSSL), hyper rustls (aws-lc-rs). 2 rounds
+of 8 s (constant rate: 15 s). hyper's runtime is per-core for all of these by default (`h2` is offered via ALPN).
+
+| target | HTTP/1.1: req/s | p99 | CPU / req | memory | HTTP/2: req/s | p99 | CPU / req | memory |
+|---|---|---|---|---|---|---|---|---|
+| `kestrel` | 146k | 4.7 ms | 58.5 µs | 102 MB | 159k | 10.8 ms | 38.5 µs | 101 MB |
+| `kestrel-inline` | 165k | 7.3 ms | 63.9 µs | 82 MB | | | | |
+| `hyper-adaptive` | **189k** | 4.9 ms | **47.4 µs** | **42 MB** | **255k** | **4.5 ms** | **19.1 µs** | **41 MB** |
+| `hyper-adaptive+shared` | 173k | 6.0 ms | 49.9 µs | 45 MB | | | | |
+| `pure-hyper` | 184k | 3.1 ms | 35.0 µs | 9 MB | 259k | 3.9 ms | 10.1 µs | 9 MB |
+
+HTTP/1.1 is wrk with 256 connections, HTTP/2 h2load with 64 connections × 16 streams (at ~260k req/s h2load's own
+TLS is the limit). At a constant rate:
+
+| target | HTTP/1.1, 50k req/s (wrk2): p99 | CPU / req | HTTP/2, 100k req/s: p99 | CPU / req |
+|---|---|---|---|---|
+| `kestrel` | 3.5 ms | 99.1 µs | 2.7 ms | 31.6 µs |
+| `hyper-adaptive` (per-core) | **2.4 ms** | 60.9 µs | **1.4 ms** | **13.5 µs** |
+| `hyper-adaptive+shared` | 2.6 ms | **52.2 µs** | | |
+
+- TLS widens the gap: on HTTP/1.1 hyper serves +30% req/s at −20% CPU per request (−40–50% at a constant
+  rate), on HTTP/2 +60% req/s at half the CPU per request and less than half the p99; memory is less than half.
+- Kestrel's TLS costs ~20–25 µs of user CPU per request on top of plaintext (`SslStream` read/write per request,
+  through the async stream stack); rustls inside the connection task costs ~8–10 µs (pure hyper: 35 vs ~25 µs).
+- The rustls handshake runs on the connection's worker (10 s timeout), never on the acceptor.
+
 ## Known temporary choices
 
 - `header_read_timeout` is disabled (no slowloris protection): hyper ≤ 1.13 re-creates the header read timer for every
@@ -342,7 +386,8 @@ Pinning is optional (and off by default: it assumes the process owns its CPUs); 
 ## Limitations
 
 - Request and response bodies are fully buffered: no streaming (SSE, large files).
-- Plain `http://` only (no TLS): HTTP/1.1, or cleartext HTTP/2 with prior knowledge (`HYPER_PROTOCOLS`); no ALPN.
+- TLS: one certificate per listener (no SNI-based selection), no client certificates, no `ITlsConnectionFeature` /
+  `ITlsHandshakeFeature`; cleartext HTTP/2 only with prior knowledge (`HYPER_PROTOCOLS`).
 - Client disconnects are not reported through `RequestAborted`.
 - No upgrade/WebSockets and no trailers.
 - With inline dispatch or `per-core`, endpoints that block synchronously block hyper worker threads.

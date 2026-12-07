@@ -35,12 +35,17 @@ RUN dotnet publish HelloHyper/HelloHyper.csproj -c Release -r linux-x64 -o /app-
 RUN dotnet publish HelloHyper/HelloHyper.csproj -c Release -r linux-x64 -o /app-aot-dyn \
     -p:PublishAot=true -p:SkipCargoBuild=true -p:RustTargetDir=/native
 
+# Self-signed benchmark certificate (ECDSA P-256) shared by all servers: /certs/cert.pem, /certs/key.pem.
+FROM docker.io/library/alpine:3.22 AS certs
+RUN apk add --no-cache openssl && mkdir /certs     && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650        -keyout /certs/key.pem -out /certs/cert.pem -subj "/CN=server"        -addext "subjectAltName=DNS:server,DNS:localhost,IP:127.0.0.1"     && chmod 644 /certs/*.pem
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 COPY --from=app /app ./
 COPY --from=aot /app-aot /app-aot
 COPY --from=aot /app-aot-dyn /app-aot-dyn
 COPY --from=native /src/target/release/examples/serve /usr/local/bin/hyper-serve
+COPY --from=certs /certs /certs
 
 EXPOSE 7878
 ENTRYPOINT ["dotnet", "HelloHyper.dll", "--urls=http://0.0.0.0:7878", "--Logging:LogLevel:Default=Warning"]

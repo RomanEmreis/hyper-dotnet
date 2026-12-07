@@ -32,7 +32,14 @@ if (useHyper)
         dispatch = builder.Configuration.GetValue<bool>("hyper-inline") ? HyperDispatchMode.Inline : HyperDispatchMode.Adaptive;
     // `--hyper-diag=raw|context`: benchmark-only short circuits (see HyperDiagnosticMode).
     Enum.TryParse<HyperDiagnosticMode>(builder.Configuration["hyper-diag"], ignoreCase: true, out var diag);
-    builder.WebHost.UseHyper(o => (o.DispatchMode, o.DiagnosticMode) = (dispatch, diag));
+    // HTTPS: the same certificate settings as Kestrel (Kestrel:Certificates:Default:Path / KeyPath, PEM).
+    var certPath = builder.Configuration["Kestrel:Certificates:Default:Path"];
+    var keyPath = builder.Configuration["Kestrel:Certificates:Default:KeyPath"];
+    builder.WebHost.UseHyper(o =>
+    {
+        (o.DispatchMode, o.DiagnosticMode) = (dispatch, diag);
+        (o.CertificatePath, o.CertificateKeyPath) = (certPath, keyPath);
+    });
 }
 
 var app = builder.Build();
