@@ -66,6 +66,8 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | `--hyper-diag=raw` | benchmark only: the .NET callback answers statically (FFI + Rust glue cost) |
 | `--hyper-diag=context` | benchmark only: pooled context + response, no ASP.NET Core pipeline |
 | `--short-circuit=true` | benchmark only: `/plaintext` is answered by the first middleware (no endpoint) |
+| `HYPER_RUNTIME=auto` | default: `per-core` when HTTP/2 is enabled (`HYPER_PROTOCOLS=http2\|auto`), `shared` for HTTP/1 only |
+| `HYPER_RUNTIME=shared` | one multi-threaded work-stealing tokio runtime |
 | `HYPER_RUNTIME=per-core` | thread-per-core: an acceptor hands each connection to the single-threaded tokio runtime with the fewest connections (all platforms) |
 | `HYPER_RUNTIME=per-core-reuseport` | thread-per-core with one `SO_REUSEPORT` listener per worker (Unix) |
 | `HYPER_PIN=1` | per-core modes: pin worker i to the i-th allowed CPU |
@@ -104,7 +106,7 @@ nghttp2's `h2load` (`--protocol h2`; prior-knowledge h2c, `--rate` maps to `--rp
 
 Targets: `kestrel`, `kestrel-inline` (Kestrel's inline scheduling + inline socket completions), `kestrel-inline-adaptive`, `hyper` (thread pool dispatch), `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
-the volga-benchmark image). Modifiers: `+percore`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+gqi-N`, `+ei-N`,
+the volga-benchmark image). Modifiers: `+percore`, `+shared`, `+reuseport`, `+pin`, `+workers-N`, `+backlog-N`, `+gqi-N`, `+ei-N`,
 `+ioev-N`, `+wks`, `+nodatas`, `+gen0-64m`, `+short`, `+nomw`, `+env-KEY=VALUE`.
 
 Profiling (`bash bench/profile.sh hyper-inline 8`) samples the server with perf in a privileged container that shares
@@ -309,13 +311,25 @@ Above ~300k req/s h2load itself is the limit (thread-per-core hyper uses ~5.5 of
   per stream onto the connection's own single-threaded runtime, the h2 connection state is never contended, and
   responses of many streams are flushed together (2–3 µs of kernel time per request vs ~6 for Kestrel).
 - On the shared (work-stealing) runtime it is the opposite: stream tasks are stolen by other workers, every response
-  wakes the connection task across threads and contends on the h2 connection lock (38–50 µs per request). For
-  HTTP/2, use `HYPER_RUNTIME=per-core`.
+  wakes the connection task across threads and contends on the h2 connection lock (38–50 µs per request).
+  Hence the runtime default (`HYPER_RUNTIME=auto`): thread-per-core when HTTP/2 is enabled, shared for HTTP/1 only.
 - Kestrel's inline scheduling does not help HTTP/2 (streams are dispatched to the thread pool anyway; more CPU).
 - The same rates over HTTP/1.1 (wrk2, 256 connections, 100k req/s): `kestrel` 47.5 µs/req, p99 3.1 ms;
   `hyper-adaptive` 44.0 µs, p99 2.9 ms; `hyper-adaptive+percore+pin` 56.5 µs, p99 9.8 ms (below saturation every
   pinned core wakes up for almost every request). With multiplexing the per-request cost drops 2–4×.
   wrk2 on this machine cannot generate much more than ~140k req/s (its CPUs are the slower cores).
+
+With the automatic runtime choice (`HYPER_PROTOCOLS=http2` alone selects thread-per-core, without pinning), another
+session, 2 rounds:
+
+| target | closed loop: req/s | p99 | CPU / req | 150k req/s: p99 | CPU / req | memory |
+|---|---|---|---|---|---|---|
+| `kestrel` | 270k | 7.4 ms | 24.5 µs | 3.3 ms | 24.3 µs | 70–85 MB |
+| `hyper-adaptive` (auto: per-core) | **306k** | **4.2 ms** | **17.1 µs** | 2.2 ms | 14.7 µs | 36–42 MB |
+| `hyper-adaptive+pin` | 298k | 5.1 ms | 18.1 µs | **1.8 ms** | **13.4 µs** | 36–40 MB |
+| `hyper-adaptive+shared` | 227k | 11.9 ms | 40.5 µs | 3.2 ms | 36.6 µs | 39–43 MB |
+
+Pinning is optional (and off by default: it assumes the process owns its CPUs); thread-per-core alone gives most of it.
 
 ## Known temporary choices
 

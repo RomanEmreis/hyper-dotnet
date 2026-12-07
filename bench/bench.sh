@@ -43,7 +43,7 @@ Usage: bench/bench.sh [options]
                              hyper-inline-aot-dyn  (Native AOT, Rust loaded from libhyper_server.so)
                              volga      (localhost/volga-bench:latest from
                                          https://github.com/RomanEmreis/volga-benchmark, calibration)
-                             modifiers: +percore +reuseport +pin +workers-N +backlog-N   (hyper runtime)
+                             modifiers: +percore +shared +reuseport +pin +workers-N +backlog-N   (hyper runtime)
                                         +gqi-N +ei-N +ioev-N  (tokio scheduler: global_queue_interval, event_interval, max_io_events)
                                         +env-KEY=VALUE        (any environment variable for the server)
                                         +wks +nodatas +gen0-64m          (.NET GC)
@@ -128,6 +128,7 @@ target_spec() {
     for m in $mods; do
         case "$m" in
             percore)    envs+=(-e HYPER_RUNTIME=per-core) ;;                 # balanced acceptor
+            shared)     envs+=(-e HYPER_RUNTIME=shared) ;;                   # work-stealing runtime (default for HTTP/1 only)
             reuseport)  envs+=(-e HYPER_RUNTIME=per-core-reuseport) ;;       # SO_REUSEPORT per worker
             pin)        envs+=(-e HYPER_PIN=1) ;;                            # pin per-core workers to CPUs
             gqi-*)      envs+=(-e "HYPER_GLOBAL_QUEUE_INTERVAL=${m#gqi-}") ;;   # tokio global_queue_interval

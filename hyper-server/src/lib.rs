@@ -192,7 +192,8 @@ enum RuntimeMode {
 }
 
 /// Experimental knobs, read from environment variables at `hs_start`:
-///   HYPER_RUNTIME=shared|per-core|per-core-reuseport  (default: shared)
+///   HYPER_RUNTIME=auto|shared|per-core|per-core-reuseport
+///                                  (default auto: per-core when HTTP/2 is enabled, shared for HTTP/1 only)
 ///   HYPER_WORKERS=N                (default: available parallelism)
 ///   HYPER_BACKLOG=N                (listen backlog, default: 1024)
 ///   HYPER_PIN=1                    (per-core modes: pin worker i to the i-th allowed CPU)
@@ -217,20 +218,29 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let mut mode = match var("HYPER_RUNTIME").map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("per-core") => RuntimeMode::PerCore,
-            Some("per-core-reuseport") => RuntimeMode::PerCoreReusePort,
-            _ => RuntimeMode::Shared,
-        };
-        if mode == RuntimeMode::PerCoreReusePort && !cfg!(unix) {
-            eprintln!("[hyper_server] per-core-reuseport needs SO_REUSEPORT (Unix); using per-core");
-            mode = RuntimeMode::PerCore;
-        }
         let protocols = match var("HYPER_PROTOCOLS").map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("http2" | "h2" | "h2c") => Protocols::Http2,
             Some("auto" | "http1,http2" | "http1andhttp2") => Protocols::Auto,
             _ => Protocols::Http1,
         };
+        // HTTP/2 keeps a connection and all its streams on one thread with thread-per-core; on the
+        // work-stealing runtime stream tasks migrate and contend on the connection state (2-3x the
+        // CPU per request). HTTP/1 alone is cheaper on the shared runtime below saturation.
+        let auto_mode = if protocols == Protocols::Http1 { RuntimeMode::Shared } else { RuntimeMode::PerCore };
+        let mut mode = match var("HYPER_RUNTIME").map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("shared") => RuntimeMode::Shared,
+            Some("per-core") => RuntimeMode::PerCore,
+            Some("per-core-reuseport") => RuntimeMode::PerCoreReusePort,
+            None | Some("auto") => auto_mode,
+            Some(other) => {
+                eprintln!("[hyper_server] unknown HYPER_RUNTIME={other}; using auto");
+                auto_mode
+            }
+        };
+        if mode == RuntimeMode::PerCoreReusePort && !cfg!(unix) {
+            eprintln!("[hyper_server] per-core-reuseport needs SO_REUSEPORT (Unix); using per-core");
+            mode = RuntimeMode::PerCore;
+        }
         let config = Self {
             mode,
             protocols,
