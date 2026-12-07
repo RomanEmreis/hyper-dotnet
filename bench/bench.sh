@@ -26,6 +26,9 @@ REQUEST_PATH="/plaintext"
 NO_BUILD=false
 BG_PATH=""
 BG_CONNECTIONS=0
+PROTOCOL="h1"
+STREAMS=16
+RATE=""
 
 usage() {
     cat <<'EOF'
@@ -59,6 +62,10 @@ Usage: bench/bench.sh [options]
   --background "PATH N"      Run a second wrk with N connections on PATH during each measured run
                              (e.g. "/block/20 32": blocking requests next to the measured ones;
                              "{rand}" in PATH becomes a random number per request: "/block/20/x{rand} 32")
+  --protocol h1|h2           h1: wrk (closed loop) / wrk2 (--rate); h2: cleartext HTTP/2 with prior knowledge
+                             via h2load (servers: HYPER_PROTOCOLS=http2, Kestrel EndpointDefaults Protocols=Http2)
+  --streams N                h2: concurrent streams per connection (h2load -m; default: 16)
+  --rate N                   Constant total request rate instead of a closed loop (h1: wrk2 -R, h2: h2load --rps)
   --no-build                 Reuse already built images
 EOF
 }
@@ -79,11 +86,15 @@ while [ "$#" -gt 0 ]; do
         --wrk-cpus) WRK_CPUS="$2"; shift 2 ;;
         --path) REQUEST_PATH="$2"; shift 2 ;;
         --background) read -r BG_PATH BG_CONNECTIONS <<<"$2"; shift 2 ;;
+        --protocol) PROTOCOL="$2"; shift 2 ;;
+        --streams) STREAMS="$2"; shift 2 ;;
+        --rate) RATE="$2"; shift 2 ;;
         --no-build) NO_BUILD=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option '$1'." ;;
     esac
 done
+case "$PROTOCOL" in h1|h2) ;; *) die "--protocol must be h1 or h2." ;; esac
 
 command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not available on PATH."
 AOT_ARGS=(--urls=http://0.0.0.0:7878 --Logging:LogLevel:Default=Warning)
@@ -133,6 +144,9 @@ target_spec() {
             *) return 1 ;;
         esac
     done
+    # Cleartext HTTP/2 only (Kestrel cannot detect the HTTP/2 preface without TLS).
+    [ "$PROTOCOL" = h2 ] && envs+=(-e HYPER_PROTOCOLS=http2 -e Kestrel__EndpointDefaults__Protocols=Http2)
+    return 0
 }
 
 
@@ -185,21 +199,39 @@ if [ "$THREADS" -eq 0 ]; then
     THREADS=$(printf '%s' "$WRK_CPUS" | tr ',' '\n' | awk -F- '{ n += ($2 == "" ? 1 : $2 - $1 + 1) } END { print n }')
 fi
 
-printf '%s CPUs: %s | server CPUs: %s | wrk CPUs: %s (%s threads, %s connections)\n' \
-    "$ENGINE" "$ENGINE_CPUS" "$SERVER_CPUS" "$WRK_CPUS" "$THREADS" "$CONNECTIONS"
+printf '%s CPUs: %s | server CPUs: %s | load CPUs: %s (%s threads, %s connections%s) | %s%s\n' \
+    "$ENGINE" "$ENGINE_CPUS" "$SERVER_CPUS" "$WRK_CPUS" "$THREADS" "$CONNECTIONS" \
+    "$([ "$PROTOCOL" = h2 ] && printf ' x %s streams' "$STREAMS")" "$PROTOCOL" "${RATE:+, constant rate $RATE req/s}"
 
 "$ENGINE" network create "$NETWORK" >/dev/null
 
-wrk_run() { # duration -> wrk output
-    "$ENGINE" run --rm --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
-        --ulimit nofile=1048576:1048576 --pids-limit -1 \
-        "$WRK_IMAGE" -t "$THREADS" -c "$CONNECTIONS" -d "$1" --timeout 2s --latency \
-        "http://server:7878${REQUEST_PATH}"
+load_cmd() { # threads connections duration [measure] -> load generator command (wrk-style output)
+    local t=$1 c=$2 d=$3 measure=${4:-}
+    if [ "$PROTOCOL" = h2 ]; then
+        local rps=(); [ -n "$RATE" ] && rps=(--rps="$(awk -v r="$RATE" -v c="$c" 'BEGIN { printf "%.3f", r / c }')")
+        printf '%s\n' --entrypoint /scripts/h2load.sh "$WRK_IMAGE" ${measure:+--percentiles} \
+            -t "$t" -c "$c" -m "$STREAMS" -D "$d" "${rps[@]}"
+    elif [ -n "$RATE" ]; then
+        printf '%s\n' --entrypoint wrk2 "$WRK_IMAGE" -t "$t" -c "$c" -d "$d" -R "$RATE" --timeout 2s --latency
+    else
+        printf '%s\n' "$WRK_IMAGE" -t "$t" -c "$c" -d "$d" --timeout 2s --latency
+    fi
 }
 
-http_get() { # url -> body (busybox wget inside the private network)
-    "$ENGINE" run --rm --network "$NETWORK" --entrypoint /bin/busybox "$WRK_IMAGE" \
-        wget -q -T 2 -O - "$1"
+load_run() { # duration [measure] -> load generator output
+    local cmd; mapfile -t cmd < <(load_cmd "$THREADS" "$CONNECTIONS" "$1" "${2:-}")
+    "$ENGINE" run --rm --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
+        --ulimit nofile=1048576:1048576 --pids-limit -1 \
+        "${cmd[@]}" "http://server:7878${REQUEST_PATH}"
+}
+
+http_get() { # url -> body (inside the private network; HTTP/2 via nghttp)
+    if [ "$PROTOCOL" = h2 ]; then
+        "$ENGINE" run --rm --network "$NETWORK" --entrypoint nghttp "$WRK_IMAGE" -t 2 "$1"
+    else
+        "$ENGINE" run --rm --network "$NETWORK" --entrypoint /bin/busybox "$WRK_IMAGE" \
+            wget -q -T 2 -O - "$1"
+    fi
 }
 
 cgroup_cpu() { # "user_usec system_usec" of the server container (cgroup v2)
@@ -236,21 +268,27 @@ for round in $(seq 1 "$ROUNDS"); do
         [ "$ready" = true ] || { "$ENGINE" logs "$SERVER"; die "$target did not start."; }
 
         printf '\n[round %s] %s: warmup %s, measure %s\n' "$round" "$target" "$WARMUP_DURATION" "$DURATION"
-        wrk_run "$WARMUP_DURATION" >/dev/null
+        load_run "$WARMUP_DURATION" >/dev/null
 
         s0=""; [ "$dotnet" = true ] && s0=$(http_get "http://server:7878/_stats")
         c0=$(cgroup_cpu)
         bg_id=""
         if [ -n "$BG_PATH" ]; then
             bg_script=(); bg_url="http://server:7878${BG_PATH}"
-            if [[ "$BG_PATH" == *"{rand}"* ]]; then
-                bg_script=(-e "WRK_PATH_TEMPLATE=$BG_PATH"); bg_url="http://server:7878/"
+            if [ "$PROTOCOL" = h2 ]; then
+                [[ "$BG_PATH" == *"{rand}"* ]] && die "{rand} background paths need --protocol h1."
+                mapfile -t bg_cmd < <(RATE="" STREAMS=1 load_cmd 2 "$BG_CONNECTIONS" "$DURATION" measure)
+            else
+                if [[ "$BG_PATH" == *"{rand}"* ]]; then
+                    bg_script=(-e "WRK_PATH_TEMPLATE=$BG_PATH"); bg_url="http://server:7878/"
+                fi
+                bg_cmd=("${bg_script[@]}" "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" -d "$DURATION" --timeout 5s --latency)
+                [ ${#bg_script[@]} -gt 0 ] && bg_cmd+=(-s /scripts/path-template.lua)
             fi
             bg_id=$("$ENGINE" run --detach --network "$NETWORK" --cpuset-cpus "$WRK_CPUS" \
-                --ulimit nofile=1048576:1048576 --pids-limit -1 "${bg_script[@]}" "$WRK_IMAGE" -t 2 -c "$BG_CONNECTIONS" \
-                -d "$DURATION" --timeout 5s --latency $([ ${#bg_script[@]} -gt 0 ] && echo "-s /scripts/path-template.lua") "$bg_url")
+                --ulimit nofile=1048576:1048576 --pids-limit -1 "${bg_cmd[@]}" "$bg_url")
         fi
-        out=$(wrk_run "$DURATION")
+        out=$(load_run "$DURATION" measure)
         c1=$(cgroup_cpu)
         bg_summary=""
         if [ -n "$bg_id" ]; then
@@ -258,19 +296,19 @@ for round in $(seq 1 "$ROUNDS"); do
             bg_out=$("$ENGINE" logs "$bg_id" 2>&1)
             "$ENGINE" rm --force "$bg_id" >/dev/null 2>&1 || true
             printf '%s\n' "$bg_out" > "$RESULTS/r${round}-${target}.background.txt"
-            bg_summary=$(awk -v p="$BG_PATH" '/^Requests\/sec:/ { r = $2 } $1 == "99%" { l = $2 } END { printf "background %s: %.0f req/s, p99 %s", p, r, l }' <<<"$bg_out")
+            bg_summary=$(awk -v p="$BG_PATH" '/^Requests\/sec:/ { r = $2 } $1 == "99%" || $1 == "99.000%" { l = $2 } END { printf "background %s: %.0f req/s, p99 %s", p, r, l }' <<<"$bg_out")
         fi
         s1=""; [ "$dotnet" = true ] && s1=$(http_get "http://server:7878/_stats")
         mem=$("$ENGINE" stats --no-stream --format '{{.MemUsage}}' "$SERVER" 2>/dev/null | awk '{ print $1 }')
 
-        printf '%s\n' "$out" > "$RESULTS/r${round}-${target}.wrk.txt"
+        printf '%s\n' "$out" > "$RESULTS/r${round}-${target}.load.txt"
         [ -n "$s1" ] && printf '%s\n%s\n' "$s0" "$s1" > "$RESULTS/r${round}-${target}.stats.json"
 
         rps=$(awk '/^Requests\/sec:/ { printf "%.0f", $2 }' <<<"$out")
         n=$(awk '/requests in/ { print $1 }' <<<"$out")
-        p50=$(to_us "$(awk '$1 == "50%" { print $2 }' <<<"$out")")
-        p99=$(to_us "$(awk '$1 == "99%" { print $2 }' <<<"$out")")
-        max=$(to_us "$(awk '$1 == "Latency" { print $4 }' <<<"$out")")
+        p50=$(to_us "$(awk '$1 == "50%" || $1 == "50.000%" { print $2 }' <<<"$out")")
+        p99=$(to_us "$(awk '$1 == "99%" || $1 == "99.000%" { print $2 }' <<<"$out")")
+        max=$(to_us "$(awk '$1 == "Latency" && !m { print $4; m = 1 }' <<<"$out")")
         errors=$(grep -E "Socket errors|Non-2xx" <<<"$out" || true)
 
         cpu="-"; cpu_user="-"; cpu_sys="-"

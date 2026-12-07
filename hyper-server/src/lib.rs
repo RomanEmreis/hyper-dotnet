@@ -39,14 +39,17 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body, Incoming},
-    header::{HeaderName, HeaderValue, CONTENT_LENGTH, SERVER, TRANSFER_ENCODING},
+    header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST, SERVER, TRANSFER_ENCODING},
     server::conn::http1,
     service::service_fn,
     HeaderMap, Request, Response, StatusCode, Version,
 };
 use hyper_util::{
-    rt::{TokioIo, TokioTimer},
-    server::graceful::GracefulShutdown,
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::{
+        conn::auto,
+        graceful::{GracefulShutdown, Watcher},
+    },
 };
 use smallvec::SmallVec;
 use tokio::{
@@ -196,8 +199,13 @@ enum RuntimeMode {
 ///   HYPER_GLOBAL_QUEUE_INTERVAL=N  (tokio: ticks between checks of the shared/remote queue; default auto-tuned)
 ///   HYPER_EVENT_INTERVAL=N         (tokio: ticks between I/O driver polls; default 61)
 ///   HYPER_MAX_IO_EVENTS=N          (tokio: max I/O events per driver tick; default 1024)
+///   HYPER_PROTOCOLS=http1|http2|auto (http2 = cleartext h2c with prior knowledge; auto detects the
+///                                    HTTP/2 preface per connection; default http1)
+///   HYPER_H2_MAX_STREAMS=N         (HTTP/2 max concurrent streams per connection; default 100, like Kestrel)
 struct Config {
     mode: RuntimeMode,
+    protocols: Protocols,
+    h2_max_streams: u32,
     workers: Option<usize>,
     pin: bool,
     global_queue_interval: Option<u32>,
@@ -218,8 +226,15 @@ impl Config {
             eprintln!("[hyper_server] per-core-reuseport needs SO_REUSEPORT (Unix); using per-core");
             mode = RuntimeMode::PerCore;
         }
+        let protocols = match var("HYPER_PROTOCOLS").map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("http2" | "h2" | "h2c") => Protocols::Http2,
+            Some("auto" | "http1,http2" | "http1andhttp2") => Protocols::Auto,
+            _ => Protocols::Http1,
+        };
         let config = Self {
             mode,
+            protocols,
+            h2_max_streams: var("HYPER_H2_MAX_STREAMS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(100),
             workers: var("HYPER_WORKERS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             pin: var("HYPER_PIN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             global_queue_interval: var("HYPER_GLOBAL_QUEUE_INTERVAL").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
@@ -229,7 +244,7 @@ impl Config {
         };
         let opt = |v: Option<String>| v.unwrap_or_else(|| "default".to_string());
         eprintln!(
-            "[hyper_server] runtime={} workers={} backlog={} pin={} global_queue_interval={} event_interval={} max_io_events={}",
+            "[hyper_server] runtime={} workers={} backlog={} pin={} global_queue_interval={} event_interval={} max_io_events={} protocols={:?} h2_max_streams={}",
             match mode {
                 RuntimeMode::Shared => "shared",
                 RuntimeMode::PerCore => "per-core",
@@ -241,6 +256,8 @@ impl Config {
             opt(config.global_queue_interval.map(|n| n.to_string())),
             opt(config.event_interval.map(|n| n.to_string())),
             opt(config.max_io_events.map(|n| n.to_string())),
+            config.protocols,
+            config.h2_max_streams,
         );
         config
     }
@@ -355,7 +372,8 @@ fn start_shared(
         HS_ERR_BIND
     })?;
     let local_addr = listener.local_addr().unwrap_or(addr);
-    let accept_task = runtime.spawn(accept_loop(listener, local_addr, handler, shutdown));
+    let builder = Arc::new(ConnBuilder::new(config));
+    let accept_task = runtime.spawn(accept_loop(listener, local_addr, handler, shutdown, builder));
     Ok((Backend::Shared { runtime, accept_task }, local_addr))
 }
 
@@ -369,6 +387,7 @@ fn start_per_core_reuseport(
     let cores = config.pin.then(core_affinity::get_core_ids).flatten();
     let mut threads = Vec::with_capacity(workers);
     let mut local_addr = addr;
+    let builder = Arc::new(ConnBuilder::new(config));
 
     for i in 0..workers {
         let runtime = new_current_thread_runtime(config)?;
@@ -382,12 +401,13 @@ fn start_per_core_reuseport(
             local_addr = listener.local_addr().unwrap_or(addr);
         }
         let shutdown = shutdown.clone();
+        let builder = builder.clone();
         let core = config.core_for(&cores, i);
         let thread = std::thread::Builder::new()
             .name(format!("hyper-core-{i}"))
             .spawn(move || {
                 pin_current_thread(core);
-                runtime.block_on(accept_loop(listener, local_addr, handler, shutdown));
+                runtime.block_on(accept_loop(listener, local_addr, handler, shutdown, builder));
                 runtime.shutdown_timeout(Duration::from_secs(1));
             })
             .map_err(|e| {
@@ -435,10 +455,11 @@ fn start_per_core_balanced(
     })?;
     let local_addr = listener.local_addr().unwrap_or(addr);
     let workers = Workers { handles, loads: (0..count).map(|_| AtomicUsize::new(0)).collect() };
+    let builder = Arc::new(ConnBuilder::new(config));
 
     // The acceptor is joined first on stop: it drains connections, then stops the workers.
     threads.insert(0, spawn_thread("hyper-acceptor".to_string(), move || {
-        acceptor.block_on(accept_loop_balanced(listener, local_addr, handler, shutdown, workers));
+        acceptor.block_on(accept_loop_balanced(listener, local_addr, handler, shutdown, workers, builder));
         let _ = stop_tx.send(true);
         acceptor.shutdown_timeout(Duration::from_secs(1));
     })?);
@@ -642,6 +663,48 @@ impl ConnCtx {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Protocols {
+    Http1,
+    Http2,
+    Auto,
+}
+
+/// Connection settings shared by all runtime modes. HTTP/1-only connections use hyper's
+/// http1 builder directly (no preface detection); otherwise hyper-util's auto builder.
+struct ConnBuilder {
+    protocols: Protocols,
+    http1: http1::Builder,
+    auto: auto::Builder<TokioExecutor>,
+}
+
+impl ConnBuilder {
+    fn new(config: &Config) -> Self {
+        let mut auto = auto::Builder::new(TokioExecutor::new());
+        auto.http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(None) // see http1_builder
+            .half_close(true);
+        // HTTP/2 streams are spawned with tokio::spawn, i.e. on the connection's runtime
+        // (the worker's own runtime in the per-core modes).
+        auto.http2().timer(TokioTimer::new()).max_concurrent_streams(config.h2_max_streams);
+        if config.protocols == Protocols::Http2 {
+            auto = auto.http2_only();
+        }
+        Self { protocols: config.protocols, http1: http1_builder(), auto }
+    }
+
+    async fn serve(&self, stream: tokio::net::TcpStream, ctx: Arc<ConnCtx>, watcher: Watcher) {
+        let svc = service_fn(move |req| handle(req, ctx.clone()));
+        let io = TokioIo::new(stream);
+        if self.protocols == Protocols::Http1 {
+            let _ = watcher.watch(self.http1.serve_connection(io, svc)).await;
+        } else {
+            let _ = watcher.watch(self.auto.serve_connection(io, svc)).await;
+        }
+    }
+}
+
 /// HTTP/1 settings shared by all runtime modes.
 fn http1_builder() -> http1::Builder {
     let mut builder = http1::Builder::new();
@@ -690,10 +753,10 @@ async fn accept_loop_balanced(
     handler: Handler,
     mut shutdown: watch::Receiver<Option<Duration>>,
     workers: Workers,
+    builder: Arc<ConnBuilder>,
 ) {
     let graceful = GracefulShutdown::new();
     let local = HsSocketAddr::from(local_addr);
-    let builder = Arc::new(http1_builder());
 
     loop {
         tokio::select! {
@@ -719,8 +782,7 @@ async fn accept_loop_balanced(
 
                 workers.handles[i].spawn(async move {
                     if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
-                        let svc = service_fn(move |req| handle(req, ctx.clone()));
-                        let _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), svc)).await;
+                        builder.serve(stream, ctx, watcher).await;
                     }
                     loads[i].fetch_sub(1, Ordering::Relaxed);
                 });
@@ -742,10 +804,10 @@ async fn accept_loop(
     local_addr: SocketAddr,
     handler: Handler,
     mut shutdown: watch::Receiver<Option<Duration>>,
+    builder: Arc<ConnBuilder>,
 ) {
     let graceful = GracefulShutdown::new();
     let local = HsSocketAddr::from(local_addr);
-    let builder = http1_builder();
 
     loop {
         tokio::select! {
@@ -761,11 +823,9 @@ async fn accept_loop(
                 let _ = stream.set_nodelay(true);
 
                 let ctx = new_conn_ctx(handler, remote, local);
-                let svc = service_fn(move |req| handle(req, ctx.clone()));
-                let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), svc));
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
+                let watcher = graceful.watcher();
+                let builder = builder.clone();
+                tokio::spawn(async move { builder.serve(stream, ctx, watcher).await });
             }
             // Shutdown requested, or the server handle is gone (sender dropped).
             _ = shutdown.changed() => break,
@@ -798,11 +858,17 @@ async fn handle(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Result<Response<Fu
             Version::HTTP_2 => b"HTTP/2",
             _ => b"HTTP/1.1",
         };
-        let headers: SmallVec<[HsHeader; INLINE_HEADERS]> = parts
+        let mut headers: SmallVec<[HsHeader; INLINE_HEADERS]> = parts
             .headers
             .iter()
             .map(|(n, v)| HsHeader { name: HsStr::new(n.as_str().as_bytes()), value: HsStr::new(v.as_bytes()) })
             .collect();
+        // HTTP/2 carries the host in the :authority pseudo-header (part of the URI).
+        if parts.version == Version::HTTP_2 && !parts.headers.contains_key(HOST) {
+            if let Some(authority) = parts.uri.authority() {
+                headers.push(HsHeader { name: HsStr::new(b"host"), value: HsStr::new(authority.as_str().as_bytes()) });
+            }
+        }
 
         let request = HsRequest {
             method: HsStr::new(parts.method.as_str().as_bytes()),

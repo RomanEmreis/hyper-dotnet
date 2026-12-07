@@ -69,7 +69,9 @@ Endpoints: `GET /plaintext` (`Hello, World!`), `GET /`, `GET /hello/{name}` (JSO
 | `HYPER_RUNTIME=per-core` | thread-per-core: an acceptor hands each connection to the single-threaded tokio runtime with the fewest connections (all platforms) |
 | `HYPER_RUNTIME=per-core-reuseport` | thread-per-core with one `SO_REUSEPORT` listener per worker (Unix) |
 | `HYPER_PIN=1` | per-core modes: pin worker i to the i-th allowed CPU |
-| `HYPER_WORKERS=N`, `HYPER_BACKLOG=N` | number of hyper workers, listen backlog |
+| `HYPER_PROTOCOLS=http1\|http2\|auto` | `http1` (default); `http2`: cleartext HTTP/2 with prior knowledge (h2c); `auto`: detect the HTTP/2 preface per connection (~5% slower on HTTP/1) |
+| `HYPER_H2_MAX_STREAMS=N` | HTTP/2 max concurrent streams per connection (default 100, like Kestrel) |
+| `HYPER_WORKERS=N`, `HYPER_BACKLOG=N` | number of hyper workers (default: one per CPU), listen backlog (default 1024; Kestrel: 512; capped by `net.core.somaxconn`) |
 | `HYPER_GLOBAL_QUEUE_INTERVAL`, `HYPER_EVENT_INTERVAL`, `HYPER_MAX_IO_EVENTS` | tokio scheduler knobs (defaults are fine, see results) |
 
 ## Benchmarks
@@ -88,7 +90,17 @@ bash bench/bench.sh --engine podman --no-build --background "/block/20 32" \
     --targets "kestrel hyper hyper-inline hyper-adaptive"    # with blocking requests next to the measured ones
 bash bench/bench.sh --engine podman --no-build --background "/block/20/x{rand} 32" \
     --targets "kestrel hyper-adaptive hyper-adaptive+nomw"    # blocking requests with unique paths
+bash bench/bench.sh --engine podman --no-build --protocol h2 --connections 64 --streams 16 \
+    --targets "kestrel hyper-adaptive+percore+pin"            # HTTP/2 (h2c) with h2load
+bash bench/bench.sh --engine podman --no-build --protocol h2 --connections 64 --streams 16 --rate 150000 \
+    --targets "kestrel hyper-adaptive+percore+pin"            # constant rate: compare CPU and latency at equal load
 ```
+
+Load generators (`bench/wrk.Dockerfile`): `wrk` (HTTP/1.1, closed loop), `wrk2` (HTTP/1.1 with `--rate`: constant
+rate, latency corrected for coordinated omission; built against LuaJIT 2.1, the bundled 2.0 crashes on musl) and
+nghttp2's `h2load` (`--protocol h2`; prior-knowledge h2c, `--rate` maps to `--rps` per connection). With
+`--protocol h2` the servers are started with `HYPER_PROTOCOLS=http2` / `Kestrel__EndpointDefaults__Protocols=Http2`
+(Kestrel cannot detect HTTP/2 without TLS, so the endpoint is HTTP/2-only).
 
 Targets: `kestrel`, `kestrel-inline` (Kestrel's inline scheduling + inline socket completions), `kestrel-inline-adaptive`, `hyper` (thread pool dispatch), `hyper-inline`, `hyper-adaptive`, `pure-hyper`, `hyper-raw`, `hyper-ctx`, Native AOT `kestrel-aot`,
 `hyper-aot`, `hyper-inline-aot` (static Rust), `hyper-inline-aot-dyn` (Rust `.so`), `volga` (calibration, needs
@@ -265,6 +277,46 @@ On Windows (load generator on the same machine, loopback) 70–80% of server CPU
 server, and tokio's AFD-based readiness I/O costs a few µs more kernel time than Kestrel's IOCP, so Kestrel leads in
 throughput there; hyper has better latency tails and lower memory.
 
+### HTTP/2 (h2c)
+
+`--protocol h2`, h2load with 64 connections × 16 streams, `GET /plaintext`, 2 rounds of 8 s each. Closed loop:
+
+| target | req/s | p50 | p99 | CPU / request | memory |
+|---|---|---|---|---|---|
+| `kestrel` | 273k | 1.7 ms | 7.6 ms | 23.4 µs (sys 5.7) | 91 MB |
+| `kestrel-inline` | 243k | 1.9 ms | 9.9 ms | 34.8 µs | 96 MB |
+| `hyper` (shared runtime, thread pool) | 187k | 3.6 ms | 14.5 ms | 49.5 µs | 66 MB |
+| `hyper-inline` (shared runtime) | 219k | 2.8 ms | 13.2 ms | 41.6 µs | 43 MB |
+| `hyper-adaptive` (shared runtime) | 235k | 2.5 ms | 10.6 ms | 38.6 µs | 43 MB |
+| `hyper-inline+percore+pin` | **306k** | **1.6 ms** | **5.8 ms** | **17.9 µs (sys 2.2)** | **40 MB** |
+| `pure-hyper` | 306k | 1.5 ms | 6.9 ms | 24.6 µs | 10 MB |
+| `pure-hyper+percore+pin` | 340k | 1.5 ms | 3.1 ms | 8.8 µs | 7 MB |
+
+Above ~300k req/s h2load itself is the limit (thread-per-core hyper uses ~5.5 of its 12 CPUs), so at a constant rate
+(`--rate`, h2load `--rps`):
+
+| target | 100k: p99 | 100k: CPU / req | 150k: p99 | 150k: CPU / req | 250k: achieved | 250k: p99 | 250k: CPU / req |
+|---|---|---|---|---|---|---|---|
+| `kestrel` | 3.9 ms | 23.1 µs | 5.8 ms | 28.0 µs | 244k | 8.9 ms | 24.9 µs |
+| `kestrel-inline` | 3.1 ms | 29.7 µs | | | | | |
+| `hyper-adaptive` (shared runtime) | 3.3 ms | 37.2 µs | 10.5 ms | 49.5 µs | 217k | 12.6 ms | 41.8 µs |
+| `hyper-adaptive+percore+pin` | **1.5 ms** | **13.4 µs** | **2.8 ms** | 18.3 µs | **250k** | **5.4 ms** | 19.1 µs |
+| `hyper-inline+percore+pin` | | | 3.2 ms | **17.2 µs** | 250k | 7.1 ms | 20.0 µs |
+| `pure-hyper+percore+pin` | | | 2.4 ms | 9.0 µs | 250k | 4.4 ms | 9.6 µs |
+
+- With thread-per-core, HTTP/2 on hyper needs **35–40% less CPU per request than Kestrel** at the same rate, with
+  half the p99 and less than half the memory. A connection and all its streams stay on one thread: hyper spawns a task
+  per stream onto the connection's own single-threaded runtime, the h2 connection state is never contended, and
+  responses of many streams are flushed together (2–3 µs of kernel time per request vs ~6 for Kestrel).
+- On the shared (work-stealing) runtime it is the opposite: stream tasks are stolen by other workers, every response
+  wakes the connection task across threads and contends on the h2 connection lock (38–50 µs per request). For
+  HTTP/2, use `HYPER_RUNTIME=per-core`.
+- Kestrel's inline scheduling does not help HTTP/2 (streams are dispatched to the thread pool anyway; more CPU).
+- The same rates over HTTP/1.1 (wrk2, 256 connections, 100k req/s): `kestrel` 47.5 µs/req, p99 3.1 ms;
+  `hyper-adaptive` 44.0 µs, p99 2.9 ms; `hyper-adaptive+percore+pin` 56.5 µs, p99 9.8 ms (below saturation every
+  pinned core wakes up for almost every request). With multiplexing the per-request cost drops 2–4×.
+  wrk2 on this machine cannot generate much more than ~140k req/s (its CPUs are the slower cores).
+
 ## Known temporary choices
 
 - `header_read_timeout` is disabled (no slowloris protection): hyper ≤ 1.13 re-creates the header read timer for every
@@ -276,7 +328,7 @@ throughput there; hyper has better latency tails and lower memory.
 ## Limitations
 
 - Request and response bodies are fully buffered: no streaming (SSE, large files).
-- HTTP/1.1 over plain `http://` only: no TLS and no HTTP/2.
+- Plain `http://` only (no TLS): HTTP/1.1, or cleartext HTTP/2 with prior knowledge (`HYPER_PROTOCOLS`); no ALPN.
 - Client disconnects are not reported through `RequestAborted`.
 - No upgrade/WebSockets and no trailers.
 - With inline dispatch or `per-core`, endpoints that block synchronously block hyper worker threads.
